@@ -8,9 +8,11 @@ class SDManager : public SDFS {
     SDManager(FSImplPtr impl) : SDFS(impl) {}
     bool start();
     void stop();
+    bool probe();
     bool cardPresent();
     void listSD(File &plSDfile, File &plSDindex, const char * dirname, uint8_t levels);
     void indexSDPlaylist();
+    void startAutoDetect();
   private:
     uint32_t _sdFCount;
   private:

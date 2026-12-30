@@ -11,7 +11,33 @@
 #define VS_PATCH_ENABLE  true
 #endif
 #include "../core/config.h"
+#include "../core/storage.h"
+#include "../core/diagnostics.h"
 #include "audioVS1053Ex.h"
+
+//---------------------------------------------------------------------------------------------------------------------
+// Linear UI volume (0..254) -> VS1053 SCI_VOL attenuation (0.5 dB steps).
+// VS1053 uses 0x00 = 0 dB (max), 0xFE = -127 dB (silence).
+// Emulate the I2S path's linear amplitude gain (sample * vol / 256).
+static uint8_t vs1053VolumeToAttenuation(uint8_t vol) {
+    if (vol == 0) return 0xFE;
+    if (vol >= 254) return 0x00;
+    float attenuation = 40.0f * log10f(256.0f / (float)vol);
+    if (attenuation >= 0xFE) return 0xFE;
+    if (attenuation < 0.0f) return 0x00;
+    return (uint8_t)(attenuation + 0.5f);
+}
+
+// Map the UI's -16..+16 treble range to VS1053 ST_AMPLITUDE (-8..+7,
+// 1.5 dB steps) without shifting the neutral point away from 0.
+static uint8_t vs1053TrebleAmplitudeNibble(int8_t gain) {
+    int value = 0;
+    if (gain > 0) value = ((int)gain * 7 + 8) / 16;
+    else if (gain < 0) value = -((-(int)gain * 8 + 7) / 16);
+    if (value < -8) value = -8;
+    if (value > 7) value = 7;
+    return (uint8_t)value & 0x0F;
+}
 
 //---------------------------------------------------------------------------------------------------------------------
 AudioBuffer::AudioBuffer(size_t maxBlockSize) {
@@ -29,22 +55,25 @@ AudioBuffer::~AudioBuffer() {
 size_t AudioBuffer::init() {
     if(m_buffer) free(m_buffer);
     m_buffer = NULL;
-    if(psramInit()) {
+    m_f_psram = false;
+    if(psramInit() && m_buffSizePSRAM > m_resBuffSizePSRAM) {
         // PSRAM found, AudioBuffer will be allocated in PSRAM
-        m_buffSize = m_buffSizePSRAM;
-        if(m_buffer == NULL) {
-            m_buffer = (uint8_t*) ps_calloc(m_buffSize, sizeof(uint8_t));
+        m_buffer = (uint8_t*) ps_calloc(m_buffSizePSRAM, sizeof(uint8_t));
+        if(m_buffer) {
+            m_f_psram = true;
             m_buffSize = m_buffSizePSRAM - m_resBuffSizePSRAM;
-            if(m_buffer == NULL) {
-                // not enough space in PSRAM, use ESP32 Flash Memory instead
-                m_buffer = (uint8_t*) calloc(m_buffSize, sizeof(uint8_t));
-                m_buffSize = m_buffSizeRAM - m_resBuffSizeRAM;
-            }
         }
-    } else {  // no PSRAM available, use ESP32 Flash Memory"
-        m_buffSize = m_buffSizeRAM * config.store.abuff;
-        m_buffer = (uint8_t*) calloc(m_buffSize, sizeof(uint8_t));
-        m_buffSize = m_buffSizeRAM * config.store.abuff - m_resBuffSizeRAM;
+    }
+    if(m_buffer == NULL) {  // no PSRAM available or allocation failed
+        uint16_t abuff = config.store.abuff;
+        if(abuff < 2) abuff = 2;
+        size_t reserve = m_resBuffSizeRAM > m_maxBlockSize ? m_resBuffSizeRAM : m_maxBlockSize;
+        size_t totalSize = m_buffSizeRAM * abuff;
+        if(totalSize < reserve + m_maxBlockSize) totalSize = reserve + m_maxBlockSize;
+        m_buffer = (uint8_t*) calloc(totalSize, sizeof(uint8_t));
+        if(!m_buffer)
+            return 0;
+        m_buffSize = totalSize - reserve;
     }
     if(!m_buffer)
         return 0;
@@ -62,33 +91,32 @@ uint16_t AudioBuffer::getMaxBlockSize(){
 }
 
 size_t AudioBuffer::freeSpace() {
-    if(m_readPtr >= m_writePtr) {
-        m_freeSpace = (m_readPtr - m_writePtr);
-    } else {
+    if(m_readPtr == m_writePtr) {
+        m_freeSpace = m_f_isEmpty ? m_buffSize : 0;
+    } else if(m_readPtr < m_writePtr) {
         m_freeSpace = (m_endPtr - m_writePtr) + (m_readPtr - m_buffer);
+    } else {
+        m_freeSpace = m_readPtr - m_writePtr;
     }
-    if(m_f_start)
-        m_freeSpace = m_buffSize;
-    return m_freeSpace - 1;
+    return m_freeSpace;
 }
 
 size_t AudioBuffer::writeSpace() {
-    if(m_readPtr >= m_writePtr) {
-        m_writeSpace = (m_readPtr - m_writePtr - 1); // readPtr must not be overtaken
+    if(m_readPtr == m_writePtr) {
+        m_writeSpace = m_f_isEmpty ? (size_t)(m_endPtr - m_writePtr) : 0;
+    } else if(m_readPtr < m_writePtr) {
+        m_writeSpace = m_endPtr - m_writePtr;
     } else {
-        if(getReadPos() == 0)
-            m_writeSpace = (m_endPtr - m_writePtr - 1);
-        else
-            m_writeSpace = (m_endPtr - m_writePtr);
+        m_writeSpace = m_readPtr - m_writePtr;
     }
-    if(m_f_start)
-        m_writeSpace = m_buffSize - 1;
     return m_writeSpace;
 }
 
 size_t AudioBuffer::bufferFilled() {
-    if(m_writePtr >= m_readPtr) {
-        m_dataLength = (m_writePtr - m_readPtr);
+    if(m_readPtr == m_writePtr) {
+        m_dataLength = m_f_isEmpty ? 0 : m_buffSize;
+    } else if(m_readPtr < m_writePtr) {
+        m_dataLength = m_writePtr - m_readPtr;
     } else {
         m_dataLength = (m_endPtr - m_readPtr) + (m_writePtr - m_buffer);
     }
@@ -96,19 +124,22 @@ size_t AudioBuffer::bufferFilled() {
 }
 
 void AudioBuffer::bytesWritten(size_t bw) {
+    if(!bw) return;
     m_writePtr += bw;
-    if(m_writePtr == m_endPtr) {
-        m_writePtr = m_buffer;
+    if(m_writePtr >= m_endPtr) {
+        m_writePtr -= m_buffSize;
     }
-    if(bw && m_f_start)
-        m_f_start = false;
+    m_f_isEmpty = false;
 }
 
 void AudioBuffer::bytesWasRead(size_t br) {
+    if(!br) return;
     m_readPtr += br;
     if(m_readPtr >= m_endPtr) {
-        size_t tmp = m_readPtr - m_endPtr;
-        m_readPtr = m_buffer + tmp;
+        m_readPtr -= m_buffSize;
+    }
+    if(m_readPtr == m_writePtr) {
+        m_f_isEmpty = true;
     }
 }
 
@@ -119,16 +150,20 @@ uint8_t* AudioBuffer::getWritePtr() {
 uint8_t* AudioBuffer::getReadPtr() {
     size_t len = m_endPtr - m_readPtr;
     if(len < m_maxBlockSize) { // be sure the last frame is completed
-        memcpy(m_endPtr, m_buffer, m_maxBlockSize - len);  // cpy from m_buffer to m_endPtr with len
+        size_t reserve = m_f_psram ? m_resBuffSizePSRAM : m_resBuffSizeRAM;
+        if(reserve < m_maxBlockSize) reserve = m_maxBlockSize;
+        size_t copyLen = m_maxBlockSize - len;
+        if(copyLen > reserve) copyLen = reserve;
+        memcpy(m_endPtr, m_buffer, copyLen);  // cpy from m_buffer to m_endPtr with len
     }
-return m_readPtr;
+    return m_readPtr;
 }
 
 void AudioBuffer::resetBuffer() {
     m_writePtr = m_buffer;
     m_readPtr = m_buffer;
     m_endPtr = m_buffer + m_buffSize;
-    m_f_start = true;
+    m_f_isEmpty = true;
     // memset(m_buffer, 0, m_buffSize); //Clear Inputbuffer
 }
 
@@ -151,23 +186,21 @@ Audio::Audio(uint8_t _cs_pin, uint8_t _dcs_pin, uint8_t _dreq_pin, SPIClass *spi
     m_endFillByte=0;
     curvol=50;
     m_LFcount=0;
+    _vuInitalized=false;
+    vuLeft=0;
+    vuRight=0;
 }
 Audio::~Audio(){
-    // destructor
+    if(m_playlistBuff) { free(m_playlistBuff); m_playlistBuff = NULL; }
 }
 //---------------------------------------------------------------------------------------------------------------------
 void Audio::initInBuff() {
     static bool f_already_done = false;
     if(!f_already_done) {
         size_t size = InBuff.init();
-        if(size == m_buffSizeRAM - m_resBuffSizeRAM) {
-            sprintf(chbuf, "PSRAM not found, inputBufferSize: %u bytes", size - 1);
+        if(size > 0) {
+            sprintf(chbuf, "PSRAM %sfound, inputBufferSize: %u bytes", InBuff.havePSRAM() ? "" : "not ", size - 1);
             if(audio_info)  audio_info(chbuf);
-            f_already_done = true;
-        }
-        if(size == m_buffSizePSRAM - m_resBuffSizePSRAM) {
-            sprintf(chbuf, "PSRAM found, inputBufferSize: %u bytes", size - 1);
-            if(audio_info) audio_info(chbuf);
             f_already_done = true;
         }
     }
@@ -198,27 +231,47 @@ void Audio::data_mode_off()
     spi_VS1053->endTransaction();                       // Allow other SPI users
 }
 //---------------------------------------------------------------------------------------------------------------------
+bool Audio::await_data_request(uint32_t timeout_ms) {
+    if(digitalRead(dreq_pin)) {
+        m_dreqFault = false;
+        return true;
+    }
+    if(m_dreqFault) return false; // already reported; avoid repeated timeouts/log spam
+    uint32_t started = millis();
+    while(!digitalRead(dreq_pin)) {
+        if((millis() - started) >= timeout_ms) {
+            m_dreqFault = true;
+            Serial.printf("##[ERROR]#\tVS1053 DREQ timeout (pin %u), check module power/SPI/connections\n", dreq_pin);
+            return false;
+        }
+    }
+    return true;
+}
+//---------------------------------------------------------------------------------------------------------------------
 uint16_t Audio::read_register(uint8_t _reg)
 {
+    if(m_dreqFault && !digitalRead(dreq_pin)) return 0;
     uint16_t result=0;
     control_mode_on();
     spi_VS1053->write(3);                                           // Read operation
     spi_VS1053->write(_reg);                                        // Register to write (0..0xF)
     // Note: transfer16 does not seem to work
     result=(spi_VS1053->transfer(0xFF) << 8) | (spi_VS1053->transfer(0xFF));  // Read 16 bits data
-    await_data_request();                                   // Wait for DREQ to be HIGH again
+    bool ok = await_data_request();                         // Wait for DREQ to be HIGH again
     control_mode_off();
-    return result;
+    return ok ? result : 0;
 }
 //---------------------------------------------------------------------------------------------------------------------
-void Audio::write_register(uint8_t _reg, uint16_t _value)
+bool Audio::write_register(uint8_t _reg, uint16_t _value)
 {
+    if(m_dreqFault && !digitalRead(dreq_pin)) return false;
     control_mode_on();
     spi_VS1053->write(2);                                           // Write operation
     spi_VS1053->write(_reg);                                        // Register to write (0..0xF)
     spi_VS1053->write16(_value);                                    // Send 16 bits data
-    await_data_request();
+    bool ok = await_data_request();
     control_mode_off();
+    return ok;
 }
 //---------------------------------------------------------------------------------------------------------------------
 size_t Audio::sendBytes(uint8_t* data, size_t len){
@@ -248,7 +301,7 @@ void Audio::sdi_send_buffer(uint8_t* data, size_t len)
     data_mode_on();
     while(len){                                             // More to do?
 
-        await_data_request();                               // Wait for space available
+        if(!await_data_request()) break;                    // Wait for space available
         chunk_length=len;
         if(len > vs1053_chunk_size){
             chunk_length=vs1053_chunk_size;
@@ -267,7 +320,7 @@ void Audio::sdi_send_fillers(size_t len){
     data_mode_on();
     while(len)                                              // More to do?
     {
-        await_data_request();                               // Wait for space available
+        if(!await_data_request()) break;                    // Wait for space available
         chunk_length=len;
         if(len > vs1053_chunk_size){
             chunk_length=vs1053_chunk_size;
@@ -280,10 +333,10 @@ void Audio::sdi_send_fillers(size_t len){
     data_mode_off();
 }
 //---------------------------------------------------------------------------------------------------------------------
-void Audio::wram_write(uint16_t address, uint16_t data){
+bool Audio::wram_write(uint16_t address, uint16_t data){
 
-    write_register(SCI_WRAMADDR, address);
-    write_register(SCI_WRAM, data);
+    if(!write_register(SCI_WRAMADDR, address)) return false;
+    return write_register(SCI_WRAM, data);
 }
 //---------------------------------------------------------------------------------------------------------------------
 uint16_t Audio::wram_read(uint16_t address){
@@ -307,22 +360,26 @@ void Audio::begin(){
     //loadUserCode(); // load in VS1053B if you want to play flac
     // Most VS1053 modules will start up in midi mode.  The result is that there is no audio
     // when playing MP3.  You can modify the board, but there is a more elegant way:
-    wram_write(0xC017, 3);                                  // GPIO DDR=3
-    wram_write(0xC019, 0);                                  // GPIO ODATA=0
+    if(!wram_write(0xC017, 3)) return;                      // GPIO DDR=3
+    if(!wram_write(0xC019, 0)) return;                      // GPIO ODATA=0
     // printDetails("After test loop");
     softReset();                                            // Do a soft reset
+    if(m_dreqFault) return;
     // Switch on the analog parts
-    write_register(SCI_AUDATA, 44100 + 1);                  // 44.1kHz + stereo
+    if(!write_register(SCI_AUDATA, 44100 + 1)) return;      // 44.1kHz + stereo
     // The next clocksetting allows SPI clocking at 5 MHz, 4 MHz is safe then.
-    write_register(SCI_CLOCKF, 6 << 12);                    // Normal clock settings multiplyer 3.0=12.2 MHz
-    write_register(SCI_MODE, _BV (SM_SDINEW) | _BV(SM_LINE1));
+    if(!write_register(SCI_CLOCKF, 6 << 12)) return;        // Normal clock settings multiplyer 3.0=12.2 MHz
+    if(!write_register(SCI_MODE, _BV (SM_SDINEW) | _BV(SM_LINE1))) return;
     // testComm("Fast SPI, Testing VS1053 read/write registers again... \n");
-    await_data_request();
+    if(!await_data_request()) return;
     //set vu meter
     setVUmeter();
+    if(m_dreqFault) return;
     m_endFillByte = wram_read(0x1E06) & 0xFF;
+    if(m_dreqFault) return;
     //  printDetails("After last clocksetting \n");
     if(VS_PATCH_ENABLE) loadUserCode(); // load in VS1053B if you want to play flac
+    if(m_dreqFault) return;
     startSong();
 }
 //---------------------------------------------------------------------------------------------------------------------
@@ -336,41 +393,26 @@ size_t Audio::bufferFree(){
 //---------------------------------------------------------------------------------------------------------------------
 
 void Audio::setVolume(uint8_t vol){
-    // Set volume.  Both left and right.
-    // Input value is 0..21.  21 is the loudest.
-    // Clicking reduced by using 0xf8 to 0x00 as limits.
-    uint16_t value;                                         // Value to send to SCI_VOL
-    uint8_t valueL, valueR;
+    // Input value is 0..254 (0 = silence, 254 = maximum), linear in
+    // amplitude like the I2S path. Convert it to VS1053's 0.5 dB
+    // attenuation register (0x00 = 0 dB, 0xFE = silence).
+    uint8_t valueL = vol;
+    uint8_t valueR = vol;
     int16_t balance_map = map(m_balance, -16, 16, -100, 100);
-    
-    valueL = vol;
-    valueR = vol;
+    if (valueL > 254) valueL = 254;
+    if (valueR > 254) valueR = 254;
+
     if (balance_map < 0) {
-        valueR = (float)valueR-(float)valueR * abs((float)balance_map)/100;
+        valueR = (uint16_t)valueR * (100 + balance_map) / 100;
     } else if (balance_map > 0) {
-        valueL = (float)valueL-(float)valueL * abs((float)balance_map)/100;
+        valueL = (uint16_t)valueL * (100 - balance_map) / 100;
     }
     curvol = vol;
 
-    uint8_t lgvolL = VS1053VOL(valueL);
-    uint8_t lgvolR = VS1053VOL(valueR);
-    if(lgvolL==VS1053VOLM) lgvolL=0;
-    if(lgvolR==VS1053VOLM) lgvolR=0;
-    valueL=map(lgvolL, 0, 254, 0xF8, 0x00);
-    valueR=map(lgvolR, 0, 254, 0xF8, 0x00);
-    value=(valueL << 8) | valueR;
+    uint8_t attL = vs1053VolumeToAttenuation(valueL);
+    uint8_t attR = vs1053VolumeToAttenuation(valueR);
+    uint16_t value = ((uint16_t)attL << 8) | attR;
     write_register(SCI_VOL, value);
-/*    uint16_t value;                                         // Value to send to SCI_VOL
-
-    if(vol > 21) vol=21;
-
-    if(vol != curvol){
-        curvol = vol;                                       // #20
-        vol=volumetable[vol];                               // Save for later use
-        value=map(vol, 0, 100, 0xF8, 0x00);                 // 0..100% to one channel
-        value=(value << 8) | value;
-        write_register(SCI_VOL, value);                     // Volume left and right
-    }*/
 }
 //---------------------------------------------------------------------------------------------------------------------
 void Audio::setTone(int8_t *rtone){                       // Set bass/treble (4 nibbles)
@@ -383,7 +425,7 @@ void Audio::setTone(int8_t *rtone){                       // Set bass/treble (4 
             {
         value=(value << 4) | rtone[i];                      // Shift next nibble in
     }
-    write_register(SCI_BASS, value);                        // Volume left and right
+    write_register(SCI_BASS, value);                        // Write tone register
 }
 /*
 Name            Bits      Description
@@ -392,31 +434,47 @@ ST FREQLIMIT    11:8      Lower limit frequency in 1000 Hz steps (1..15)       /
 SB AMPLITUDE    7:4        Bass Enhancement in 1 dB steps (0..15, 0 = off)
 SB FREQLIMIT    3:0        Lower limit frequency in 10 Hz steps (2..15)        // 20..150
 */
-/*
-void Audio::setTone(int8_t gainLowPass, int8_t gainBandPass, int8_t gainHighPass){ 
-  if(gainLowPass<0) gainLowPass=0;
-  if(gainLowPass>15) gainLowPass=15;
-  if(gainBandPass<0) gainBandPass=0;
-  if(gainBandPass>13) gainBandPass=13;
-  int8_t rtone[] = {(int8_t)map(gainHighPass, -16, 16, -8, 7), (int8_t)(2+gainBandPass), gainLowPass, (int8_t)(15-gainBandPass)};
-  setTone(rtone);
-}
-*/
-void Audio::setTone(int8_t gainLowPass, int8_t gainBandPass, int8_t gainHighPass){ 
+void Audio::setTone(int8_t gainLowPass, int8_t gainBandPass, int8_t gainHighPass){
   gainHighPass = constrain(gainHighPass, -16, 16);
   gainBandPass = constrain(gainBandPass, -16, 16);
   gainLowPass = constrain(gainLowPass, -16, 16);
 
-  uint8_t trebleFreqLimit = map(-gainBandPass, -16, 16, 1, 15);
-  uint8_t bassFreqLimit = map(gainBandPass, -16, 16, 2, 15);
-  uint8_t st_amplitude = map(gainHighPass, -16, 16, -8, 7);
-  uint8_t sb_amplitude = map(gainLowPass, -16, 16, 0, 15);
-  uint16_t sci_bass = (st_amplitude << 12) | (trebleFreqLimit << 8) |
-                      (sb_amplitude << 4) | bassFreqLimit;
+  // VS1053 has a bass booster (0..+15 dB, no cut) and a treble
+  // shelf (-8..+7 in 1.5 dB steps). There is no separate mid band;
+  // the middle control shifts the bass/treble crossover limits
+  // around the I2S defaults (80 Hz and 6 kHz).
+  uint8_t sb_amplitude = 0;
+  if (gainLowPass > 0) {
+    sb_amplitude = (uint8_t)(((uint16_t)gainLowPass * 15 + 8) / 16);
+    if (sb_amplitude > 15) sb_amplitude = 15;
+  }
+  uint8_t st_amplitude = vs1053TrebleAmplitudeNibble(gainHighPass);
+
+  uint8_t bassFreqLimit;
+  uint8_t trebleFreqLimit;
+  if (gainBandPass >= 0) {
+    bassFreqLimit   = 8 + (uint8_t)(((uint16_t)gainBandPass * 7 + 8) / 16);   // 80..150 Hz
+    trebleFreqLimit = 6 - (uint8_t)(((uint16_t)gainBandPass * 5 + 8) / 16);   // 6..1 kHz
+  } else {
+    uint8_t cut = (uint8_t)(-gainBandPass);
+    bassFreqLimit   = 8 - (uint8_t)(((uint16_t)cut * 6 + 8) / 16);            // 80..20 Hz
+    trebleFreqLimit = 6 + (uint8_t)(((uint16_t)cut * 9 + 8) / 16);            // 6..15 kHz
+  }
+  if (bassFreqLimit < 2) bassFreqLimit = 2;
+  if (bassFreqLimit > 15) bassFreqLimit = 15;
+  if (trebleFreqLimit < 1) trebleFreqLimit = 1;
+  if (trebleFreqLimit > 15) trebleFreqLimit = 15;
+
+  uint16_t sci_bass = ((uint16_t)st_amplitude << 12) |
+                      ((uint16_t)trebleFreqLimit << 8) |
+                      ((uint16_t)sb_amplitude << 4) |
+                      (uint16_t)bassFreqLimit;
   write_register(SCI_BASS, sci_bass);
 }
 
 void Audio::setBalance(int8_t bal){ 
+  if(bal < -16) bal = -16;
+  if(bal > 16) bal = 16;
   m_balance = bal;
   setVolume(curvol);
 }
@@ -428,6 +486,7 @@ uint8_t Audio::getVolume()                                 // Get the currenet v
 //----------------------------------------------------------------------------------------------------------------------
 void Audio::startSong()
 {
+    if(m_dreqFault) return;
     sdi_send_fillers(2052);
 }
 //---------------------------------------------------------------------------------------------------------------------
@@ -436,6 +495,7 @@ void Audio::stopSong()
     uint16_t modereg;                                       // Read from mode register
     int i;                                                  // Loop control
     if(audiofile){
+      StorageGuard _fs;
       audiofile.close();
     }
     m_f_localfile = false;
@@ -443,12 +503,17 @@ void Audio::stopSong()
     m_f_webstream = false;
     m_f_running = false;
 
+    if(m_dreqFault) return;
     sdi_send_fillers(2052);
+    if(m_dreqFault) return;
     delay(10);
-    write_register(SCI_MODE, _BV (SM_SDINEW) | _BV(SM_CANCEL));
+    if(!write_register(SCI_MODE, _BV (SM_SDINEW) | _BV(SM_CANCEL))) return;
     for(i=0; i < 200; i++) {
+        if(m_dreqFault) return;
         sdi_send_fillers(32);
+        if(m_dreqFault) return;
         modereg = read_register(SCI_MODE);  // Read status
+        if(m_dreqFault) return;
         if((modereg & _BV(SM_CANCEL)) == 0) {
             sdi_send_fillers(2052);
             sprintf(chbuf, "Song stopped correctly after %d msec", i * 10);
@@ -464,7 +529,8 @@ void Audio::stopSong()
 //---------------------------------------------------------------------------------------------------------------------
 void Audio::softReset()
 {
-    write_register(SCI_MODE, _BV (SM_SDINEW) | _BV(SM_RESET));
+    if(m_dreqFault) return;
+    if(!write_register(SCI_MODE, _BV (SM_SDINEW) | _BV(SM_RESET))) return;
     delay(100);
     await_data_request();
 }
@@ -648,7 +714,10 @@ void Audio::processLocalFile() {
            }
     }
     //----------------------------------------------------------------------------------------------------
-    bytesAddedToBuffer = audiofile.read(InBuff.getWritePtr(), bytesCanBeWritten);
+    {
+        StorageGuard _fs;
+        bytesAddedToBuffer = audiofile.read(InBuff.getWritePtr(), bytesCanBeWritten);
+    }
     if(bytesAddedToBuffer > 0) {
         InBuff.bytesWritten(bytesAddedToBuffer);
     }
@@ -745,7 +814,11 @@ void Audio::processLocalFile() {
 
         f_stream = false;
         m_f_localfile = false;
-        char *afn =strdup(audiofile.name()); // store temporary the name
+        char *afn = NULL;
+        {
+            StorageGuard _fs;
+            afn = strdup(audiofile.name()); // store temporary the name
+        }
         stopSong();
         sprintf(chbuf, "End of file \"%s\"", afn);
         if(audio_info) audio_info(chbuf);
@@ -763,7 +836,7 @@ void Audio::processWebStream(){
     static uint32_t byteCounter;                                // count received data
     static uint32_t chunksize;                                  // chunkcount read from stream
     static uint32_t tmr_1s;                                     // timer 1 sec
-    static uint32_t loopCnt;                                    // count loops if clientbuffer is empty
+    static uint32_t lastRxMs;                                   // last received data timestamp
     static uint32_t metacount;                                  // counts down bytes between metadata
 
 
@@ -774,9 +847,9 @@ void Audio::processWebStream(){
         byteCounter = 0;
         chunksize = 0;
         bytesDecoded = 0;
-        loopCnt = 0;
         tmr_1s = millis();
         m_t0 = millis();
+        lastRxMs = millis();
         metacount = m_metaint;
         readMetadata(0, true); // reset all static vars
     }
@@ -792,30 +865,33 @@ void Audio::processWebStream(){
     // if we have chunked data transfer: get the chunksize- - - - - - - - - - - - - - - - - - - - - - - - - - - - - - -
     if(m_f_chunked && !m_chunkcount && availableBytes) { // Expecting a new chunkcount?
         int b = _client->read();
+        if(b < 0) return;
         if(b == '\r') return;
         if(b == '\n'){
             m_chunkcount = chunksize;
             chunksize = 0;
             if(m_f_tts){
                 m_contentlength = m_chunkcount; // tts has one chunk only
+                m_streamType = ST_WEBFILE;
                 m_f_webfile = true;
                 m_f_chunked = false;
             }
             return;
         }
-        // We have received a hexadecimal character.  Decode it and add to the result.
-        b = toupper(b) - '0';                       // Be sure we have uppercase
-        if(b > 9) b = b - 7;                        // Translate A..F to 10..15
-        chunksize = (chunksize << 4) + b;
+        int v = -1;
+        if(b >= '0' && b <= '9') v = b - '0';
+        else if(b >= 'a' && b <= 'f') v = b - 'a' + 10;
+        else if(b >= 'A' && b <= 'F') v = b - 'A' + 10;
+        if(v >= 0) chunksize = (chunksize << 4) + (uint32_t)v;
         return;
     }
 
     // if we have metadata: get them - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - -
     if(!metacount && !m_f_swm && availableBytes){
-        int16_t b = _client->read();
+        int b = _client->read();
         if(b >= 0) {
-            if(m_f_chunked) m_chunkcount--;
-            if(readMetadata(b)) metacount = m_metaint;
+            if(m_f_chunked && m_chunkcount) m_chunkcount--;
+            if(readMetadata((uint8_t)b)) metacount = m_metaint;
         }
         return;
     }
@@ -831,16 +907,14 @@ void Audio::processWebStream(){
         }
     }
 
-    // if the buffer can't filled for several seconds try a new connection  - - - - - - - - - - - - - - - - - - - - - -
-    if(f_stream && !availableBytes){
-        loopCnt++;
-        if(loopCnt > 200000) {              // wait several seconds
-            loopCnt = 0;
-            if(audio_info) audio_info("Stream lost -> try new connection");
-            connecttohost(m_lastHost);
-        }
+    // if the buffer can't be filled for several seconds try a new connection  - - - - - - - - - - - - - - - - - - - -
+    if(f_stream && !availableBytes && InBuff.bufferFilled() <= maxFrameSize &&
+       (millis() - lastRxMs) >= AUDIO_STREAM_STALL_TIMEOUT_MS) {
+        lastRxMs = millis();
+        if(audio_info) audio_info("Stream lost -> try new connection");
+        connecttohost(m_lastHost);
+        return;
     }
-    if(availableBytes) loopCnt = 0;
 
 
     // buffer fill routine  - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - -
@@ -849,7 +923,7 @@ void Audio::processWebStream(){
         if(!m_f_swm)    bytesCanBeWritten = min(metacount,  bytesCanBeWritten);
         if(m_f_chunked) bytesCanBeWritten = min(m_chunkcount, bytesCanBeWritten);
 
-        int16_t bytesAddedToBuffer = 0;
+        int bytesAddedToBuffer = 0;
 
         if(psramFound()) if(bytesCanBeWritten > 4096) bytesCanBeWritten = 4096; // PSRAM throttle
 
@@ -858,16 +932,18 @@ void Audio::processWebStream(){
             // then the file is completely read, but:
             // m4a files can have more data  (e.g. pictures ..) after the audio Block
             // therefore it is bad to read anything else (this can generate noise)
-            if(byteCounter + bytesCanBeWritten >= m_contentlength) bytesCanBeWritten = m_contentlength - byteCounter;
+            if(byteCounter >= m_contentlength) bytesCanBeWritten = 0;
+            else if(byteCounter + bytesCanBeWritten >= m_contentlength) bytesCanBeWritten = m_contentlength - byteCounter;
         }
 
-        bytesAddedToBuffer = _client->read(InBuff.getWritePtr(), bytesCanBeWritten);
+        bytesAddedToBuffer = bytesCanBeWritten ? _client->read(InBuff.getWritePtr(), bytesCanBeWritten) : 0;
 
         if(bytesAddedToBuffer > 0) {
             if(m_streamType == ST_WEBFILE)             byteCounter  += bytesAddedToBuffer;  // Pull request #42
-            if(!m_f_swm)                metacount  -= bytesAddedToBuffer;
-            if(m_f_chunked)             m_chunkcount -= bytesAddedToBuffer;
+            if(!m_f_swm)    metacount   = metacount   > (uint32_t)bytesAddedToBuffer ? metacount   - bytesAddedToBuffer : 0;
+            if(m_f_chunked) m_chunkcount = m_chunkcount > (uint32_t)bytesAddedToBuffer ? m_chunkcount - bytesAddedToBuffer : 0;
             InBuff.bytesWritten(bytesAddedToBuffer);
+            lastRxMs = millis();
         }
 
         if(InBuff.bufferFilled() > maxFrameSize && !f_stream) {  // waiting for buffer filled
@@ -927,12 +1003,12 @@ void Audio::processWebStream(){
         }
         stopSong(); // Correct close when play known length sound #74 and before callback #112
         if(m_f_tts){
-            sprintf(chbuf, "End of speech: \"%s\"", m_lastHost);
+            snprintf(chbuf, sizeof(chbuf), "End of speech: \"%.480s\"", m_lastHost);
             if(audio_info) audio_info(chbuf);
             if(audio_eof_speech) audio_eof_speech(m_lastHost);
         }
         else{
-            sprintf(chbuf, "End of webstream: \"%s\"", m_lastHost);
+            snprintf(chbuf, sizeof(chbuf), "End of webstream: \"%.480s\"", m_lastHost);
             if(audio_info) audio_info(chbuf);
             if(audio_eof_stream) audio_eof_stream(m_lastHost);
         }
@@ -980,7 +1056,10 @@ bool Audio::readPlayListData() {
         while(true) { // inner while
             uint16_t pos = 0;
             while(_client->available()){ // super inner while :-))
-                pl[pos] = _client->read();
+                int ch = _client->read();
+                if(ch < 0) break;
+                if(pos >= 511) { pos = 510; }
+                pl[pos] = (char)ch;
                 ctl++;
                 if(pl[pos] == '\n') {pl[pos] = '\0'; pos++; break;}
             //    if(pl[pos] == '&' ) {pl[pos] = '\0'; pos++; break;}
@@ -1063,8 +1142,12 @@ const char* Audio::parsePlaylist_M3U(){
             break;
         }
     }
+    if(host) {
+        free(m_playlistBuff);
+        m_playlistBuff = strdup(host);
+    }
     vector_clear_and_shrink(m_playlistContent);
-    return host;
+    return m_playlistBuff;
 }
 //----------------------------------------------------------------------------------------------------------------------
 const char* Audio::parsePlaylist_PLS(){
@@ -1103,7 +1186,12 @@ const char* Audio::parsePlaylist_PLS(){
             goto exit;                                                  // Invalid username or password
         }
     }
-    return host;
+    if(host) {
+        free(m_playlistBuff);
+        m_playlistBuff = strdup(host);
+    }
+    vector_clear_and_shrink(m_playlistContent);
+    return m_playlistBuff;
 
 exit:
     m_f_running = false;
@@ -1153,7 +1241,12 @@ const char* Audio::parsePlaylist_ASX(){                             // Advanced 
             host = m_playlistContent[i];
         }
     }
-    return host;
+    if(host) {
+        free(m_playlistBuff);
+        m_playlistBuff = strdup(host);
+    }
+    vector_clear_and_shrink(m_playlistContent);
+    return m_playlistBuff;
 }
 //---------------------------------------------------------------------------------------------------------------------
 bool Audio::latinToUTF8(char* buff, size_t bufflen){
@@ -1204,54 +1297,58 @@ bool Audio::latinToUTF8(char* buff, size_t bufflen){
 //---------------------------------------------------------------------------------------------------------------------
 bool Audio::parseHttpResponseHeader() { // this is the response to a GET / request
     static uint32_t notavailablefor = 0;
-    if(getDatamode() != HTTP_RESPONSE_HEADER) return false;
-    if(_client->available() == 0) {
-      if (notavailablefor == 0) notavailablefor = millis();
-      if (millis() - notavailablefor > HEADER_TIMEOUT) {
-        notavailablefor = 0;
-        if(audio_showstation) audio_showstation("");
-        if(audio_icydescription) audio_icydescription("");
-        if(audio_icyurl) audio_icyurl("");
-        AUDIO_ERROR("Host not available");
-        m_lastHost[0] = '\0';
-        setDatamode(AUDIO_NONE);
-        stopSong();
-      }
-      return false;
-    }
-    notavailablefor = 0;
-    char rhl[512]; // responseHeaderline
-    bool ct_seen = false;
-    uint32_t ctime = millis();
-    uint32_t timeout = 2500; // ms
+    static uint32_t headerStarted = 0;
+    static uint16_t pos = 0;
+    static bool ct_seen = false;
+    static char rhl[512];
 
-    while(true){  // outer while
-        uint16_t pos = 0;
-        if((millis() - ctime) > timeout) {
-            log_e("timeout");
-            goto exit;
-        }
-        while(_client->available()){
-            uint8_t b = _client->read();
+    if(getDatamode() != HTTP_RESPONSE_HEADER) return false;
+
+    if(m_f_firstCall) { // reset parser for a new response
+        m_f_firstCall = false;
+        notavailablefor = 0;
+        headerStarted = millis();
+        pos = 0;
+        ct_seen = false;
+        rhl[0] = '\0';
+    }
+    if(headerStarted == 0) headerStarted = millis();
+
+    while(true) {
+        bool gotLine = false;
+        while(_client->available()) {
+            int b = _client->read();
+            if(b < 0) break;
+            notavailablefor = 0;
+            if(b == '\r') continue;
             if(b == '\n') {
-                if(!pos){ // empty line received, is the last line of this responseHeader
+                rhl[pos] = '\0';
+                if(pos == 0) {
                     if(ct_seen) goto lastToDo;
-                    else goto exit;
+                    goto exit;
                 }
+                pos = 0;
+                gotLine = true;
                 break;
             }
-            if(b == '\r') rhl[pos] = 0;
             if(b < 0x20) continue;
-            rhl[pos] = b;
-            pos++;
-            if(pos == 511){pos = 510; continue;}
-            if(pos == 510){
-                rhl[pos] = '\0';
-                if(m_f_Log) log_i("responseHeaderline overflow");
-            }
-        } // inner while
+            if(pos < sizeof(rhl) - 1) rhl[pos++] = (char)b;
+        }
 
-        if(!pos){vTaskDelay(3); continue;}
+        if(!gotLine) {
+            uint32_t now = millis();
+            if((now - headerStarted) > ((uint32_t)HEADER_TIMEOUT * 2)) {
+                log_e("header timeout");
+                goto exit;
+            }
+            if(notavailablefor == 0) notavailablefor = now;
+            if((now - notavailablefor) > HEADER_TIMEOUT) {
+                log_e("header idle timeout");
+                goto exit;
+            }
+            vTaskDelay(3);
+            return false; // keep partial line for the next call
+        }
 
         if(m_f_Log) {log_i("httpResponseHeader: %s", rhl);}
 
@@ -1263,15 +1360,17 @@ bool Audio::parseHttpResponseHeader() { // this is the response to a GET / reque
         }
 
         if(startsWith(rhl, "HTTP/")){ // HTTP status error code
-            char statusCode[5];
-            statusCode[0] = rhl[9];
-            statusCode[1] = rhl[10];
-            statusCode[2] = rhl[11];
-            statusCode[3] = '\0';
-            int sc = atoi(statusCode);
-            if(sc > 310){ // e.g. HTTP/1.1 301 Moved Permanently
-                if(audio_showstreamtitle) audio_showstreamtitle(rhl);
-                goto exit;
+            if(strlen(rhl) >= 12) {
+                char statusCode[5];
+                statusCode[0] = rhl[9];
+                statusCode[1] = rhl[10];
+                statusCode[2] = rhl[11];
+                statusCode[3] = '\0';
+                int sc = atoi(statusCode);
+                if(sc > 310){ // e.g. HTTP/1.1 301 Moved Permanently
+                    if(audio_showstreamtitle) audio_showstreamtitle(rhl);
+                    goto exit;
+                }
             }
         }
 
@@ -1283,23 +1382,10 @@ bool Audio::parseHttpResponseHeader() { // this is the response to a GET / reque
         }
 
         else if(startsWith(rhl, "location:")) {
-            int pos = indexOf(rhl, "http", 0);
-            if(pos >= 0){
-                const char* c_host = (rhl + pos);
+            int locpos = indexOf(rhl, "http", 0);
+            if(locpos >= 0){
+                const char* c_host = (rhl + locpos);
                 if(strcmp(c_host, m_lastHost) != 0) { // prevent a loop
-                    int pos_slash = indexOf(c_host, "/", 9);
-                    if(pos_slash > 9){
-                        // if(!strncmp(c_host, m_lastHost, pos_slash)){
-                        //     AUDIO_INFO("redirect to new extension at existing host \"%s\"", c_host);
-                        //     if(m_playlistFormat == FORMAT_M3U8) {
-                        //         strcpy(m_lastHost, c_host);
-                        //         m_f_m3u8data = true;
-                        //     }
-                        //     httpPrint(c_host);
-                        //     while(_client->available()) _client->read(); // empty client buffer
-                        //     return true;
-                        // }
-                    }
                     AUDIO_INFO("redirect to new host \"%s\"", c_host);
                     connecttohost(c_host);
                     return true;
@@ -1308,58 +1394,47 @@ bool Audio::parseHttpResponseHeader() { // this is the response to a GET / reque
         }
 
         else if(startsWith(rhl, "content-encoding:")){
-            if(indexOf(rhl, "gzip")){
-                AUDIO_INFO("can't extract gzip");
+            char* enc = rhl + 17;
+            while(*enc == ' ') enc++;
+            if(indexOf(enc, "gzip", 0) >= 0 || indexOf(enc, "deflate", 0) >= 0){
+                AUDIO_INFO("can't extract compressed content");
                 goto exit;
             }
         }
 
         else if(startsWith(rhl, "content-disposition:")) {
-            int pos1, pos2; // pos3;
             // e.g we have this headerline:  content-disposition: attachment; filename=stream.asx
-            // filename is: "stream.asx"
-            pos1 = indexOf(rhl, "filename=", 0);
+            int pos1 = indexOf(rhl, "filename=", 0);
             if(pos1 > 0){
                 pos1 += 9;
                 if(rhl[pos1] == '\"') pos1++;  // remove '\"' around filename if present
-                pos2 = strlen(rhl);
-                if(rhl[pos2 - 1] == '\"') rhl[pos2 - 1] = '\0';
+                int pos2 = strlen(rhl);
+                if(pos2 > 0 && rhl[pos2 - 1] == '\"') rhl[pos2 - 1] = '\0';
+                AUDIO_INFO("Filename is %s", rhl + pos1);
             }
-            AUDIO_INFO("Filename is %s", rhl + pos1);
-        }
-
-        // if(startsWith(rhl, "set-cookie:")         ||
-        //         startsWith(rhl, "pragma:")        ||
-        //         startsWith(rhl, "expires:")       ||
-        //         startsWith(rhl, "cache-control:") ||
-        //         startsWith(rhl, "icy-pub:")       ||
-        //         startsWith(rhl, "p3p:")           ||
-        //         startsWith(rhl, "accept-ranges:") ){
-        //     ; // do nothing
-        // }
-
-        else if(startsWith(rhl, "connection:")) {
-            if(indexOf(rhl, "close", 0) >= 0) {; /* do nothing */}
-        }
-
-        else if(startsWith(rhl, "icy-genre:")) {
-            ; // do nothing Ambient, Rock, etc
         }
 
         else if(startsWith(rhl, "icy-br:")) {
             const char* c_bitRate = (rhl + 7);
             int32_t br = atoi(c_bitRate); // Found bitrate tag, read the bitrate in Kbit
-            br = br * 1000;
-            m_bitrate= br;
-            sprintf(chbuf, "%ld", br);
-            if(audio_bitrate) audio_bitrate(chbuf);
+            if(br > 0) {
+                br = br * 1000;
+                m_bitrate = (uint16_t)br;
+                sprintf(chbuf, "%ld", br);
+                if(audio_bitrate) audio_bitrate(chbuf);
+            }
         }
 
         else if(startsWith(rhl, "icy-metaint:")) {
             const char* c_metaint = (rhl + 12);
-            int32_t i_metaint = atoi(c_metaint);
-            m_metaint = i_metaint;
-            if(m_metaint) m_f_swm = false     ;                            // Multimediastream
+            long i_metaint = strtol(c_metaint, NULL, 10);
+            if(i_metaint > 0 && i_metaint <= 0x7FFFFF) {
+                m_metaint = (uint32_t)i_metaint;
+                m_f_swm = false;                             // Multimediastream
+            } else {
+                m_metaint = 0;
+                m_f_swm = true;                              // no metadata
+            }
         }
 
         else if(startsWith(rhl, "icy-name:")) {
@@ -1373,10 +1448,14 @@ bool Audio::parseHttpResponseHeader() { // this is the response to a GET / reque
 
         else if(startsWith(rhl, "content-length:")) {
             const char* c_cl = (rhl + 15);
-            int32_t i_cl = atoi(c_cl);
-            m_contentlength = i_cl;
-            m_streamType = ST_WEBFILE; // Stream comes from a fileserver
-            if(m_f_Log) AUDIO_INFO("content-length: %lu", m_contentlength);
+            while(*c_cl == ' ') c_cl++;
+            char* endp = NULL;
+            unsigned long cl = (*c_cl == '-') ? 0 : strtoul(c_cl, &endp, 10);
+            if(endp != c_cl && cl > 0 && cl <= 0x7FFFFFFFUL) {
+                m_contentlength = (uint32_t)cl;
+                m_streamType = ST_WEBFILE; // Stream comes from a fileserver
+                if(m_f_Log) AUDIO_INFO("content-length: %lu", m_contentlength);
+            }
         }
 
         else if(startsWith(rhl, "icy-description:")) {
@@ -1404,10 +1483,18 @@ bool Audio::parseHttpResponseHeader() { // this is the response to a GET / reque
             AUDIO_INFO("authentification failed, wrong credentials?");
             goto exit;
         }
-        else {;}
+
+        if((millis() - headerStarted) > ((uint32_t)HEADER_TIMEOUT * 2)) {
+            log_e("header timeout");
+            goto exit;
+        }
     } // outer while
 
     exit:  // termination condition
+        notavailablefor = 0;
+        headerStarted = 0;
+        pos = 0;
+        ct_seen = false;
         if(audio_showstation) audio_showstation("");
         if(audio_icydescription) audio_icydescription("");
         if(audio_icyurl) audio_icyurl("");
@@ -1419,7 +1506,6 @@ bool Audio::parseHttpResponseHeader() { // this is the response to a GET / reque
     lastToDo:
         if(m_codec != CODEC_NONE){
             setDatamode(AUDIO_DATA); // Expecting data now
-            // if(!initializeDecoder()) return false;
             if(m_f_Log) {log_i("Switch to DATA, metaint is %d", m_metaint);}
             if(m_playlistFormat != FORMAT_M3U8 && audio_lasthost) audio_lasthost(m_lastHost);
             m_controlCounter = 0;
@@ -1441,39 +1527,37 @@ bool Audio::readMetadata(uint8_t b, bool first) {
 
     static uint16_t pos_ml = 0;                          // determines the current position in metaline
     static uint16_t metalen = 0;
+    static bool     discard = false;
     // - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - -
     if(first){
         pos_ml = 0;
         metalen = 0;
+        discard = false;
         return true;
     }
     // - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - -
     if(!metalen) {                                       // First byte of metadata?
-        metalen = b * 16 + 1;                            // New count for metadata including length byte
-        if(metalen >512){
-            if(audio_info) audio_info("Metadata block to long! Skipping all Metadata from now on.");
-            m_f_swm = true;                              // expect stream without metadata
+        metalen = (uint16_t)b * 16 + 1;                  // New count for metadata including length byte
+        pos_ml = 0;
+        chbuf[0] = 0;
+        discard = (metalen > sizeof(chbuf) - 2);
+        if(discard) {
+            if(audio_info) audio_info("Metadata block too long, ignoring its content");
         }
-        pos_ml = 0; chbuf[pos_ml] = 0;                   // Prepare for new line
     }
     else {
-
-        chbuf[pos_ml] = (char) b;                        // Put new char in metaline
-        if(pos_ml < 510) pos_ml ++;
-        chbuf[pos_ml] = 0;
-        if(pos_ml == 509) log_e("metaline overflow in AUDIO_METADATA!") ;
-        if(pos_ml == 510) { ; /* last current char in b */}
+        if(!discard) {
+            if(pos_ml < sizeof(chbuf) - 2) {
+                chbuf[pos_ml++] = (char)b;
+                chbuf[pos_ml] = 0;
+            } else {
+                discard = true;
+            }
+        }
     }
 
     if(--metalen == 0) {
-        if(strlen(chbuf)) {                             // Any info present?
-            // metaline contains artist and song name.  For example:
-            // "StreamTitle='Don McLean - American Pie';StreamUrl='';"
-            // Sometimes it is just other info like:
-            // "StreamTitle='60s 03 05 Magic60s';StreamUrl='';"
-            // Isolate the StreamTitle, remove leading and trailing quotes if present.
-            // log_i("ST %s", metaline);
-
+        if(!discard && strlen(chbuf)) {                 // Any info present?
             latinToUTF8(chbuf, sizeof(chbuf)); // convert to UTF-8 if necessary
 
             int pos = indexOf(chbuf, "song_spot", 0);    // remove some irrelevant infos
@@ -1483,7 +1567,8 @@ bool Audio::readMetadata(uint8_t b, bool first) {
 
             if(!m_f_localfile) showstreamtitle(chbuf);   // Show artist and title if present in metadata
         }
-        return true ;
+        discard = false;
+        return true;
     }
     return false; // end_METADATA
 }
@@ -1604,12 +1689,15 @@ uint32_t Audio::stop_mp3client(){
     uint32_t pos = 0;
     if(m_f_localfile){
         pos = getFilePos() - InBuff.bufferFilled();
-        audiofile.close();
+        {
+            StorageGuard _fs;
+            audiofile.close();
+        }
         m_f_localfile=false;
     }
     int v=read_register(SCI_VOL);
     m_f_webstream=false;
-    write_register(SCI_VOL, 0);                         // Mute while stopping
+    write_register(SCI_VOL, 0xFEFE);                    // Silence while stopping (0 is max volume)
     #ifdef ESP_ARDUINO_3
     _client->clear();                                     // Flush stream client
     #else
@@ -1627,6 +1715,7 @@ void Audio::setDefaults(){
     InBuff.resetBuffer();
     vector_clear_and_shrink(m_playlistURL);
     vector_clear_and_shrink(m_playlistContent);
+    if(m_playlistBuff) { free(m_playlistBuff); m_playlistBuff = NULL; }
     if(config.getMode()!=PM_SDCARD){
       if(_client) _client->stop();
       _client = static_cast<WiFiClient*>(&client); /* default to *something* so that no NULL deref can happen */
@@ -1682,35 +1771,53 @@ void Audio::setVUmeter() {
 /**
  * \brief get current measured VU Meter
  *
- * Returns the calculated peak sample values from both channels in 3 dB
- * increaments through. Where the high byte represent the left channel,
- * and the low bytes the right channel.
- *
- * Values from 0 to 31 are valid for both channels.
+ * Returns the calculated peak sample values from both channels in 1 dB
+ * increments. High byte represents the left channel, low byte the right.
+ * Values from 0 (no sound) to 96 (maximum) are valid for both channels
+ * in VS1053B patches 2.3 and newer.
  *
  * \warning This feature is only available with patches that support VU meter.
  */
 //const uint8_t everyn = 4;
 void Audio::computeVUlevel() {
-  /*if(!VS_PATCH_ENABLE) return;
-  static uint8_t cc = 0;
-  cc++;
-  if(!_vuInitalized || !config.store.vumeter || cc!=everyn) return;
-  if(cc==everyn) cc=0;*/
-  int16_t reg = read_register(SCI_AICTRL3);
-  vuLeft = map((uint8_t)(reg & 0x00FF), 85, 92, 0, 255);
-  vuRight = map((uint8_t)(reg >> 8), 85, 92, 0, 255);
-  if(vuLeft>config.vuThreshold)  config.vuThreshold=vuLeft;
-  if(vuRight>config.vuThreshold) config.vuThreshold=vuRight;
+  if(!VS_PATCH_ENABLE) return;
+  if(!_vuInitalized || !config.store.vumeter) return;
+  // VS1053B patches >= 2.3 return 1 dB steps in range 0..96:
+  // high byte = left channel, low byte = right channel.
+  // This is called from the player loop at a limited rate, never from DspTask.
+  uint16_t reg = read_register(SCI_AICTRL3);
+  uint8_t rawL = (uint8_t)(reg >> 8);
+  uint8_t rawR = (uint8_t)(reg & 0x00FF);
+  // Expand the practical top part of the 0..96 dB VU scale to the whole bar.
+  // Higher VU_MIN_DB = more visible swing, but quiet passages are clipped to 0.
+  auto mapVu = [](uint8_t raw) -> uint8_t {
+    if(raw <= VU_MIN_DB) return 0;
+    if(raw >= VU_MAX_DB) return 255;
+    return (uint8_t)(((uint16_t)(raw - VU_MIN_DB) * 255) / (VU_MAX_DB - VU_MIN_DB));
+  };
+  vuLeft = mapVu(rawL);
+  vuRight = mapVu(rawR);
+  if(vuLeft > config.vuThreshold)  config.vuThreshold = vuLeft;
+  if(vuRight > config.vuThreshold) config.vuThreshold = vuRight;
 }
 
 uint16_t Audio::get_VUlevel(uint16_t dimension){
   if(!VS_PATCH_ENABLE) return 0;
-  if(!_vuInitalized || !config.store.vumeter/* || config.vuThreshold==0*/) return 0;
-  computeVUlevel();
-  uint8_t L = map(vuLeft, config.vuThreshold, 0, 0, dimension);
-  uint8_t R = map(vuRight, config.vuThreshold, 0, 0, dimension);
-  return (L << 8) | R;
+  if(!_vuInitalized || !config.store.vumeter) return 0;
+  // Return values compatible with VuWidget: loud = 0 (top not cleared),
+  // silence = dimension (whole bar cleared). No SPI access here.
+  uint8_t quiet = dimension > 255 ? 255 : (uint8_t)dimension;
+  if(config.vuThreshold == 0) return ((uint16_t)quiet << 8) | quiet;
+  auto level = [&](uint8_t v) -> uint8_t {
+    if(v >= config.vuThreshold) return 0;
+    uint32_t out = (uint32_t)(config.vuThreshold - v) * dimension / config.vuThreshold;
+    if(out > dimension) out = dimension;
+    if(out > 255) out = 255;
+    return (uint8_t)out;
+  };
+  uint8_t L = level(vuLeft);
+  uint8_t R = level(vuRight);
+  return ((uint16_t)L << 8) | R;
 }
 //---------------------------------------------------------------------------------------------------------------------
 void Audio::setConnectionTimeout(uint16_t timeout_ms, uint16_t timeout_ms_ssl){
@@ -1719,17 +1826,28 @@ void Audio::setConnectionTimeout(uint16_t timeout_ms, uint16_t timeout_ms_ssl){
 }
 
 void Audio::connectTask(void* pvParams) {
-  ConnectParams* params = static_cast<ConnectParams*>(pvParams);
-  Audio* self = params->instance;
-  if(self->_client){
-    self->_connectionResult = self->_client->connect(params->hostwoext, params->port/*, self->m_f_ssl ? self->m_timeout_ms_ssl : self->m_timeout_ms*/);
-  }else{
+  diagRegisterTask("ConnectTask");
+  Audio* self = static_cast<Audio*>(pvParams);
+  for(;;) {
+    ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
+    ConnectParams* params = self->_pendingConnect;
+    if(params == nullptr) {
+      self->_connectTaskBusy = false;
+      self->_connectionResult = false;
+      continue;
+    }
     self->_connectionResult = false;
+    bool result = false;
+    if(self->_client){
+      uint32_t timeout = self->m_f_ssl ? self->m_timeout_ms_ssl : self->m_timeout_ms;
+      result = self->_client->connect(params->hostwoext, params->port, timeout);
+    }
+    free((void*)params->hostwoext);
+    delete params;
+    self->_pendingConnect = nullptr;
+    self->_connectionResult = result;
+    self->_connectTaskBusy = false;
   }
-  free((void*)params->hostwoext);
-  delete params;
-  self->_connectTaskHandle = nullptr;
-  vTaskDelete(nullptr);
 }
 
 //---------------------------------------------------------------------------------------------------------------------
@@ -1772,7 +1890,10 @@ bool Audio::connecttohost(const char* host, const char* user, const char* pwd) {
     // In the URL there may be an extension, like noisefm.ru:8000/play.m3u&t=.m3u
     pos_slash     = indexOf(h_host, "/", 0);
     pos_colon     = indexOf(h_host, ":", 0);
-        if(isalpha(h_host[pos_colon + 1])) pos_colon = -1; // no portnumber follows
+    if(pos_colon >= 0) {
+        size_t hlen = strlen(h_host);
+        if((size_t)pos_colon + 1 < hlen && isalpha(h_host[pos_colon + 1])) pos_colon = -1; // no portnumber follows
+    }
     pos_ampersand = indexOf(h_host, "&", 0);
 
     char *hostwoext = NULL;                                  // "skonto.ls.lv:8002" in "skonto.ls.lv:8002/mp3"
@@ -1780,12 +1901,15 @@ bool Audio::connecttohost(const char* host, const char* user, const char* pwd) {
 
     if(pos_slash > 1) {
         hostwoext = (char*)malloc(pos_slash + 2);
+        if(!hostwoext) { free(l_host); free(h_host); return false; }
         memcpy(hostwoext, h_host, pos_slash);
         hostwoext[pos_slash] = '\0';
-        uint16_t extLen =  urlencode_expected_len(h_host + pos_slash);
+        const char* path = h_host + pos_slash;
+        size_t extLen = urlencode_expected_len(path);
         extension = (char *)malloc(extLen + 20);
-        memcpy(extension, h_host + pos_slash, extLen);
-        urlencode(extension, extLen, true);
+        if(!extension) { free(hostwoext); free(l_host); free(h_host); return false; }
+        memcpy(extension, path, strlen(path) + 1);
+        urlencode(extension, extLen + 20, true);
     }
     else{  // url has no extension
         hostwoext = strdup(h_host);
@@ -1850,17 +1974,38 @@ bool Audio::connecttohost(const char* host, const char* user, const char* pwd) {
     if(!config.store.watchdog){
       res = _client->connect(hostwoext, port, m_f_ssl ? m_timeout_ms_ssl : m_timeout_ms);
     }else{
-      ConnectParams* params = new ConnectParams{ strdup(hostwoext), port, this }; _connectionResult = false;
-      xTaskCreatePinnedToCore(connectTask, "ConnectTask", WATCHDOG_TASK_SIZE, params, WATCHDOG_TASK_PRIORITY, &_connectTaskHandle, WATCHDOG_TASK_CORE_ID);
-      for(;;){
-        if(millis()-t>(m_f_ssl ? m_timeout_ms_ssl : m_timeout_ms) || _connectionResult) break;
+      uint32_t timeout = m_f_ssl ? m_timeout_ms_ssl : m_timeout_ms;
+      uint32_t busyWaitStart = millis();
+      while (_connectTaskBusy && (millis() - busyWaitStart) < timeout + 3000) {
+        feedLoopWDT();
         vTaskDelay(10);
       }
-      res = _connectionResult;
-      if (_connectTaskHandle!=nullptr) {
-        vTaskDelete(_connectTaskHandle);
-        _connectTaskHandle = nullptr;
-        AUDIO_INFO("WATCH DOG HAS FINISHED A WORK, BYE!");
+      if(_connectTaskBusy) {
+        AUDIO_INFO("Previous connect is still busy");
+        res = false;
+      } else {
+        ConnectParams* params = new ConnectParams{ strdup(hostwoext), port, this };
+        _connectionResult = false;
+        _pendingConnect = params;
+        _connectTaskBusy = true;
+        if (_connectTaskHandle == nullptr) {
+          xTaskCreatePinnedToCore(connectTask, "ConnectTask", WATCHDOG_TASK_SIZE, this, WATCHDOG_TASK_PRIORITY, &_connectTaskHandle, WATCHDOG_TASK_CORE_ID);
+        }
+        if (_connectTaskHandle != nullptr) {
+          xTaskNotifyGive(_connectTaskHandle);
+          for(;;){
+            if(!_connectTaskBusy) break;
+            if(millis() - t > timeout + 2000) break;
+            feedLoopWDT();
+            vTaskDelay(10);
+          }
+          if(_connectTaskBusy) AUDIO_INFO("Connect task is still busy");
+          res = !_connectTaskBusy && _connectionResult;
+        } else {
+          if(_pendingConnect) { free(_pendingConnect->hostwoext); delete _pendingConnect; _pendingConnect = nullptr; }
+          _connectTaskBusy = false;
+          res = _client->connect(hostwoext, port, timeout);
+        }
       }
     }
     
@@ -1918,12 +2063,12 @@ void Audio::loadUserCode(void) {
       n &= 0x7FFF;
       val = flac_plugin[i++];
       while (n--) {
-        write_register(addr, val);
+        if(!write_register(addr, val)) return;
       }
     } else {           /* Copy run, copy n samples */
       while (n--) {
         val = flac_plugin[i++];
-        write_register(addr, val);
+        if(!write_register(addr, val)) return;
       }
     }
   }
@@ -1991,13 +2136,16 @@ bool Audio::connecttoFS(fs::FS &fs, const char* path, uint32_t resumeFilePos) {
     sprintf(chbuf, "Reading file: \"%s\"", audioName);
     if(audio_info) {vTaskDelay(2); audio_info(chbuf);}
     if(audio_beginSDread) audio_beginSDread();
-    audiofile.close();
-    if(fs.exists(audioName)) {
-        audiofile = fs.open(audioName);
-    } else {
-        UTF8toASCII(audioName);
+    {
+        StorageGuard _fs;
+        audiofile.close();
         if(fs.exists(audioName)) {
             audiofile = fs.open(audioName);
+        } else {
+            UTF8toASCII(audioName);
+            if(fs.exists(audioName)) {
+                audiofile = fs.open(audioName);
+            }
         }
     }
 
@@ -2007,9 +2155,12 @@ bool Audio::connecttoFS(fs::FS &fs, const char* path, uint32_t resumeFilePos) {
     }
 
     m_f_localfile = true;
-    m_file_size = audiofile.size();//TEST loop
-    
-    char* afn = strdup(audiofile.name());                   // audioFileName
+    char* afn = NULL;
+    {
+        StorageGuard _fs;
+        m_file_size = audiofile.size();//TEST loop
+        afn = strdup(audiofile.name());                   // audioFileName
+    }
     uint8_t dotPos = lastIndexOf(afn, ".");
     for(uint8_t i = dotPos + 1; i < strlen(afn); i++){
         afn[i] = toLowerCase(afn[i]);
@@ -2060,7 +2211,10 @@ bool Audio::connecttoFS(fs::FS &fs, const char* path, uint32_t resumeFilePos) {
     sprintf(chbuf, "The %s format is not supported", afn + dotPos);
     if(audio_info) audio_info(chbuf);
     if(audio_error) audio_error(chbuf);
-    audiofile.close();
+    {
+        StorageGuard _fs;
+        audiofile.close();
+    }
     if(afn) free(afn);
     return false;
 }
@@ -2534,19 +2688,41 @@ void Audio::showID3Tag(const char* tag, const char* value){
 }
 //---------------------------------------------------------------------------------------------------------------------
 uint32_t Audio::getFileSize(){
+    StorageGuard _fs;
     if (!audiofile) return 0;
     uint32_t s = audiofile.size();
     return s;
 }
 //---------------------------------------------------------------------------------------------------------------------
 uint32_t Audio::getFilePos(){
+    StorageGuard _fs;
     if (!audiofile) return 0;
     uint32_t p = audiofile.position();
     return p;
 }
 //---------------------------------------------------------------------------------------------------------------------
+uint32_t Audio::getPlaybackFilePos(){
+    if (!audiofile) return 0;
+    uint32_t pos = getFilePos();
+    uint32_t buffered = InBuff.bufferFilled();
+    uint32_t cur = pos > buffered ? pos - buffered : 0;
+    if(cur < m_audioDataStart) cur = m_audioDataStart;
+    if(m_audioDataSize) {
+        uint32_t end = m_audioDataStart + m_audioDataSize;
+        if(end > m_audioDataStart && cur > end) cur = end;
+    }
+    return cur;
+}
+//---------------------------------------------------------------------------------------------------------------------
 bool Audio::setFilePos(uint32_t pos){
     if (!audiofile) return false;
+    if(pos < m_audioDataStart) pos = m_audioDataStart;
+    if(m_audioDataSize) {
+        uint32_t end = m_audioDataStart + m_audioDataSize;
+        if(end > m_audioDataStart && pos > end) pos = end;
+    }
+    InBuff.resetBuffer();
+    StorageGuard _fs;
     bool s = audiofile.seek(pos);
     return s;
 }

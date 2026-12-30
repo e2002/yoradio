@@ -2,6 +2,9 @@
 #define common_gfx_h
 #include "../widgets/widgetsconfig.h" // displayXXXDDDDconf.h
 #include "utf8Rus.h"
+#if !defined(DSP_LCD)
+#include "yofont.h"
+#endif
 
 typedef struct clipArea {
   uint16_t left; 
@@ -64,6 +67,11 @@ class DspCore: public yoDisplay {
     void * getScrollId() { return _scrollid; }
     uint16_t textWidth(const char *txt);
     #if !defined(DSP_LCD)
+      using yoDisplay::write;
+      size_t write(uint8_t data) override {
+        if(gfxFont) return Adafruit_GFX::write(data);
+        return yofontWrite(*this, data, cursor_x, cursor_y, textcolor, textbgcolor, textsize_x, textsize_y, wrap, _width);
+      }
       inline void writePixel(int16_t x, int16_t y, uint16_t color) {
         if(_clipping){
           if ((x < _cliparea.left) || (x > _cliparea.left+_cliparea.width) || (y < _cliparea.top) || (y > _cliparea.top + _cliparea.height)) return;

@@ -1,3 +1,4 @@
+#include "../core/diagnostics.h"
 /*
   Asynchronous TCP library for Espressif MCUs
 
@@ -200,6 +201,7 @@ static void _handle_async_event(lwip_event_packet_t * e){
 }
 
 static void _async_service_task(void *pvParameters){
+    diagRegisterTask("async_tcp");
     lwip_event_packet_t * packet = NULL;
     for (;;) {
         if(_get_async_event(&packet)){

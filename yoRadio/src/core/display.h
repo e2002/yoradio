@@ -23,7 +23,7 @@ class Display {
   public:
     uint16_t currentPlItem;
     uint16_t numOfNextStation;
-    displayMode_e _mode;
+    volatile displayMode_e _mode;
   public:
     Display() {};
     ~Display();
@@ -40,8 +40,6 @@ class Display {
     bool deepsleep();
     void wakeup();
     void setContrast();
-    void lock()   { _locked=true; }
-    void unlock() { _locked=false; }
     uint16_t width();
     uint16_t height();
   private:
@@ -57,8 +55,8 @@ class Display {
     ClockWidget *_clock;
     Page *_boot;
     TextWidget *_bootstring, *_volip, *_voltxt, *_rssi, *_bitrate;
-    bool _locked = false;
     uint8_t _bootStep;
+    bool _dspAwake = false;
     void _time(bool redraw = false);
     void _apScreen();
     void _swichMode(displayMode_e newmode);
@@ -81,7 +79,7 @@ class Display {
   public:
     uint16_t currentPlItem;
     uint16_t numOfNextStation;
-    displayMode_e _mode;
+    volatile displayMode_e _mode;
   public:
     Display() {};
     displayMode_e mode() { return _mode; }
@@ -100,8 +98,6 @@ class Display {
     bool deepsleep(){return true;}
     void wakeup(){}
     void printPLitem(uint8_t pos, const char* item){}
-    void lock()   {}
-    void unlock() {}
     uint16_t width(){ return 0; }
     uint16_t height(){ return 0; }
   private:

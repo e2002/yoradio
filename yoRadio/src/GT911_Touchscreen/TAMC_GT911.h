@@ -12,6 +12,8 @@
 #define ROTATION_INVERTED  (uint8_t)1
 #define ROTATION_RIGHT     (uint8_t)2
 #define ROTATION_NORMAL    (uint8_t)3
+#define ROTATION_IDENTITY  (uint8_t)4
+#define ROTATION_INVERT_XY (uint8_t)5
 
 
 // Real-time command (Write only)

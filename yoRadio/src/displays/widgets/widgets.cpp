@@ -355,7 +355,8 @@ void SliderWidget::_reset() {
  ************************/
 #if !defined(DSP_LCD) && !defined(DSP_OLED)
 VuWidget::~VuWidget() {
-  if(_canvas) free(_canvas);
+  delete _canvas;
+  _canvas = nullptr;
 }
 
 void VuWidget::init(WidgetConfig wconf, VUBandsConfig bands, uint16_t vumaxcolor, uint16_t vumincolor, uint16_t bgcolor) {
@@ -363,89 +364,180 @@ void VuWidget::init(WidgetConfig wconf, VUBandsConfig bands, uint16_t vumaxcolor
   _vumaxcolor = vumaxcolor;
   _vumincolor = vumincolor;
   _bands = bands;
-  _canvas = new Canvas(_bands.width * 2 + _bands.space, _bands.height);
+  _measL = 0;
+  _measR = 0;
+  _lastUpdate = 0;
+  _drawn = false;
+  _canvas = nullptr;
+  // The default (vertical) layout is drawn directly on the display.
+  // The canvas is allocated only when the horizontal layout needs a framebuffer.
+  if(_config.align) {
+    _canvas = new Canvas(_bands.width * 2 + _bands.space, _bands.height);
+  }
 }
 
+void VuWidget::_drawVerticalChannel(uint16_t x, uint16_t oldMeas, uint16_t newMeas,
+                                    uint16_t dimension, bool force) {
+  if(dimension == 0 || _bands.perheight == 0) return;
+  uint16_t step = dimension / _bands.perheight;
+  if(step == 0) return;
+  uint16_t barH = step > _bands.vspace ? step - _bands.vspace : 1;
+  uint16_t maxColorEnd = (_bands.height / _bands.perheight) * 3;
+
+  auto drawBands = [&](uint16_t fromY, uint16_t toY) {
+    for(uint16_t by = 0; by < dimension; by += step) {
+      uint16_t byEnd = by + barH;
+      if(byEnd > dimension) byEnd = dimension;
+      uint16_t y0 = by > fromY ? by : fromY;
+      uint16_t y1 = byEnd < toY ? byEnd : toY;
+      if(y0 < y1) {
+        uint16_t color = (by < maxColorEnd) ? _vumaxcolor : _vumincolor;
+        dsp.fillRect(x, _config.top + y0, _bands.width, y1 - y0, color);
+      }
+    }
+  };
+
+  if(force) {
+    dsp.fillRect(x, _config.top, _bands.width, dimension, _bgcolor);
+    drawBands(0, dimension);
+    uint16_t cut = newMeas > dimension ? dimension : newMeas;
+    if(cut) dsp.fillRect(x, _config.top, _bands.width, cut, _bgcolor);
+    return;
+  }
+  if(newMeas == oldMeas) return;
+  uint16_t top = min(oldMeas, newMeas);
+  uint16_t bottom = max(oldMeas, newMeas);
+  if(top >= dimension) return;
+  if(bottom > dimension) bottom = dimension;
+  if(top >= bottom) return;
+  dsp.fillRect(x, _config.top + top, _bands.width, bottom - top, _bgcolor);
+  if(newMeas < oldMeas) drawBands(top, bottom);
+}
+
+void VuWidget::_drawCanvas(){
+  if(!_canvas) return;
+  uint16_t totalWidth = _bands.width * 2 + _bands.space;
+  uint16_t dimension = _bands.width;
+  if(dimension == 0 || _bands.perheight == 0) return;
+  uint16_t step = dimension / _bands.perheight;
+  if(step == 0) return;
+  uint16_t h = step > _bands.vspace ? step - _bands.vspace : 1;
+  uint16_t bandColor;
+  _canvas->fillRect(0, 0, totalWidth, _bands.height, _bgcolor);
+  for(uint16_t i = 0; i < dimension; i += step) {
+    #ifndef BOOMBOX_STYLE
+      bandColor = (i > _bands.width - (_bands.width / _bands.perheight) * 4) ? _vumaxcolor : _vumincolor;
+      _canvas->fillRect(i, 0, h, _bands.height, bandColor);
+      _canvas->fillRect(i + _bands.width + _bands.space, 0, h, _bands.height, bandColor);
+    #else
+      bandColor = (i > (_bands.width / _bands.perheight)) ? _vumincolor : _vumaxcolor;
+      _canvas->fillRect(i, 0, h, _bands.height, bandColor);
+      bandColor = (i > _bands.width - (_bands.width / _bands.perheight) * 3) ? _vumaxcolor : _vumincolor;
+      _canvas->fillRect(i + _bands.width + _bands.space, 0, h, _bands.height, bandColor);
+    #endif
+  }
+  uint16_t clearL = min(_measL, (uint16_t)_bands.width);
+  uint16_t clearR = min(_measR, (uint16_t)_bands.width);
+  #ifndef BOOMBOX_STYLE
+    _canvas->fillRect(_bands.width - clearL, 0, clearL, _bands.height, _bgcolor);
+    _canvas->fillRect(_bands.width * 2 + _bands.space - clearR, 0, clearR, _bands.height, _bgcolor);
+    dsp.drawRGBBitmap(_config.left, _config.top, _canvas->getBuffer(), totalWidth, _bands.height);
+  #else
+    _canvas->fillRect(0, 0, clearL, _bands.height, _bgcolor);
+    _canvas->fillRect(_bands.width * 2 + _bands.space - clearR, 0, clearR, _bands.height, _bgcolor);
+    dsp.startWrite();
+    dsp.setAddrWindow(_config.left, _config.top, totalWidth, _bands.height);
+    dsp.writePixels((uint16_t*)_canvas->getBuffer(), totalWidth * _bands.height);
+    dsp.endWrite();
+  #endif
+}
 
 void VuWidget::_draw(){
   if(!_active || _locked) return;
-#if !defined(USE_NEXTION) && I2S_DOUT==255
-/*  static uint8_t cc = 0;
-  cc++;
-  if(cc>0){
-    player.getVUlevel();
-    cc=0;
-  }*/
-#endif
-  static uint16_t measL, measR;
-  uint16_t bandColor;
-  uint16_t dimension = _config.align?_bands.width:_bands.height;
-  uint16_t vulevel = player.get_VUlevel(dimension);
-  
+  uint32_t now = millis();
+  uint32_t elapsed = _lastUpdate ? (now - _lastUpdate) : VU_REFRESH_INTERVAL_MS;
+  if(elapsed > 200) elapsed = 200;
+  _lastUpdate = now;
+  if(_bands.perheight == 0) return;
+
+  uint16_t dimension = _config.align ? _bands.width : _bands.height;
+  if(dimension == 0) return;
+  // Time-based ballistics: fast attack, slower release.
+  // Keeps configured fadespeed (px/10 ms) semantics independent of FPS.
+  uint32_t baseStep = (uint32_t)_bands.fadespeed * elapsed;
+  uint16_t attackStep = (baseStep + VU_ATTACK_DIV - 1) / VU_ATTACK_DIV;
+  uint16_t releaseStep = (baseStep + VU_RELEASE_DIV - 1) / VU_RELEASE_DIV;
+  if(attackStep == 0 && _bands.fadespeed > 0) attackStep = 1;
+  if(releaseStep == 0 && _bands.fadespeed > 0) releaseStep = 1;
+  bool played = player.isRunning();
+  uint16_t vulevel = played ? player.get_VUlevel(dimension) : 0;
+
   uint8_t L = (vulevel >> 8) & 0xFF;
   uint8_t R = vulevel & 0xFF;
-  
-  bool played = player.isRunning();
-  if(played){
-    measL=(L>=measL)?measL + _bands.fadespeed:L;
-    measR=(R>=measR)?measR + _bands.fadespeed:R;
+
+  uint16_t prevL = _measL;
+  uint16_t prevR = _measR;
+  bool hadDrawn = _drawn;
+
+  if(!hadDrawn){
+    if(played) {
+      _measL = L;
+      _measR = R;
+    } else {
+      _measL = dimension;
+      _measR = dimension;
+    }
+  } else if(played){
+    if(L > _measL) {
+      _measL = min<uint16_t>(L, _measL + releaseStep);
+    } else if(L < _measL) {
+      _measL = (_measL - L > attackStep) ? (_measL - attackStep) : L;
+    }
+    if(R > _measR) {
+      _measR = min<uint16_t>(R, _measR + releaseStep);
+    } else if(R < _measR) {
+      _measR = (_measR - R > attackStep) ? (_measR - attackStep) : R;
+    }
   }else{
-    if(measL<dimension) measL += _bands.fadespeed;
-    if(measR<dimension) measR += _bands.fadespeed;
+    if(_measL < dimension) _measL = min<uint16_t>(dimension, _measL + releaseStep);
+    if(_measR < dimension) _measR = min<uint16_t>(dimension, _measR + releaseStep);
   }
-  if(measL>dimension) measL=dimension;
-  if(measR>dimension) measR=dimension;
-  uint8_t h=(dimension/_bands.perheight)-_bands.vspace;
-  _canvas->fillRect(0,0,_bands.width * 2 + _bands.space,_bands.height, _bgcolor);
-  for(int i=0; i<dimension; i++){
-    if(i%(dimension/_bands.perheight)==0){
-      if(_config.align){
-        #ifndef BOOMBOX_STYLE
-          bandColor = (i>_bands.width-(_bands.width/_bands.perheight)*4)?_vumaxcolor:_vumincolor;
-          _canvas->fillRect(i, 0, h, _bands.height, bandColor);
-          _canvas->fillRect(i + _bands.width + _bands.space, 0, h, _bands.height, bandColor);
-        #else
-          bandColor = (i>(_bands.width/_bands.perheight))?_vumincolor:_vumaxcolor;
-          _canvas->fillRect(i, 0, h, _bands.height, bandColor);
-          bandColor = (i>_bands.width-(_bands.width/_bands.perheight)*3)?_vumaxcolor:_vumincolor;
-          _canvas->fillRect(i + _bands.width + _bands.space, 0, h, _bands.height, bandColor);
-        #endif
-      }else{
-        bandColor = (i<(_bands.height/_bands.perheight)*3)?_vumaxcolor:_vumincolor;
-        _canvas->fillRect(0, i, _bands.width, h, bandColor);
-        _canvas->fillRect(_bands.width + _bands.space, i, _bands.width, h, bandColor);
-      }
+  if(_measL > dimension) _measL = dimension;
+  if(_measR > dimension) _measR = dimension;
+
+  // Nothing changed visually: do not touch the display/SPI at all.
+  if(hadDrawn && _measL == prevL && _measR == prevR) return;
+
+  if(_config.align) {
+    _drawCanvas();
+  } else {
+    uint16_t totalWidth = _bands.width * 2 + _bands.space;
+    if(!hadDrawn) {
+      dsp.fillRect(_config.left, _config.top, totalWidth, _bands.height, _bgcolor);
+    }
+    if(!hadDrawn || _measL != prevL) {
+      _drawVerticalChannel(_config.left, prevL, _measL, dimension, !hadDrawn);
+    }
+    if(!hadDrawn || _measR != prevR) {
+      _drawVerticalChannel(_config.left + _bands.width + _bands.space, prevR, _measR, dimension, !hadDrawn);
     }
   }
-  if(_config.align){
-    #ifndef BOOMBOX_STYLE
-      _canvas->fillRect(_bands.width-measL, 0, measL, _bands.width, _bgcolor);
-      _canvas->fillRect(_bands.width * 2 + _bands.space - measR, 0, measR, _bands.width, _bgcolor);
-      dsp.drawRGBBitmap(_config.left, _config.top, _canvas->getBuffer(), _bands.width * 2 + _bands.space, _bands.height);
-    #else
-      _canvas->fillRect(0, 0, _bands.width-(_bands.width-measL), _bands.width, _bgcolor);
-      _canvas->fillRect(_bands.width * 2 + _bands.space - measR, 0, measR, _bands.width, _bgcolor);
-      dsp.startWrite();
-      dsp.setAddrWindow(_config.left, _config.top, _bands.width * 2 + _bands.space, _bands.height);
-      dsp.writePixels((uint16_t*)_canvas->getBuffer(), (_bands.width * 2 + _bands.space)*_bands.height);
-      dsp.endWrite();
-    #endif
-  }else{
-    _canvas->fillRect(0, 0, _bands.width, measL, _bgcolor);
-    _canvas->fillRect(_bands.width + _bands.space, 0, _bands.width, measR, _bgcolor);
-    dsp.startWrite();
-    dsp.setAddrWindow(_config.left, _config.top, _bands.width * 2 + _bands.space, _bands.height);
-    dsp.writePixels((uint16_t*)_canvas->getBuffer(), (_bands.width * 2 + _bands.space)*_bands.height);
-    dsp.endWrite();
-  }
+  _drawn = true;
 }
 
 void VuWidget::loop(){
-  if(_active || !_locked) _draw();
+  if(!_active || _locked) return;
+  if(millis() - _lastUpdate < VU_REFRESH_INTERVAL_MS) return;
+  _draw();
 }
 
 void VuWidget::_clear(){
   dsp.fillRect(_config.left, _config.top, _bands.width * 2 + _bands.space, _bands.height, _bgcolor);
+  _drawn = false;
+}
+
+void VuWidget::_reset(){
+  _drawn = false;
 }
 #else // DSP_LCD
 VuWidget::~VuWidget() { }
@@ -455,6 +547,7 @@ void VuWidget::init(WidgetConfig wconf, VUBandsConfig bands, uint16_t vumaxcolor
 void VuWidget::_draw(){ }
 void VuWidget::loop(){ }
 void VuWidget::_clear(){ }
+void VuWidget::_reset(){ }
 #endif
 
 /************************
@@ -590,8 +683,17 @@ void ProgressWidget::loop() {
 /**************************
       CLOCK WIDGET
  **************************/
+
 void ClockWidget::init(WidgetConfig wconf, uint16_t fgcolor, uint16_t bgcolor){
   Widget::init(wconf, fgcolor, bgcolor);
+  _space = 0;
+  _dateheight = 0;
+  _animating = false;
+  _animX = _animY = 0;
+  _animAccX = _animAccY = 0;
+  _animVX = _animVY = 0;
+  _animLast = 0;
+  _animTransferUs = 0;
   _timeheight = _textHeight();
   _fullclock = TIME_SIZE>35 || DSP_MODEL==DSP_ILI9225;
   if(_fullclock) _superfont = TIME_SIZE / 17; //magick
@@ -669,14 +771,14 @@ Adafruit_GFX& ClockWidget::getRealDsp(){
   return dsp;
 }
 
-void ClockWidget::_printClock(bool force){
+void ClockWidget::_printClock(bool force, bool clear, bool toggleDots){
   auto& gfx = getRealDsp();
   gfx.setTextSize(Clock_GFXfontPtr==nullptr?TIME_SIZE:1);
   gfx.setFont(Clock_GFXfontPtr);
   bool clockInTitle=!config.isScreensaver && _config.top<_timeheight; //DSP_SSD1306x32
   if(force){
-    _clearClock();
     _getTimeBounds();
+    if(clear) _clearClock();
     #ifndef DSP_OLED
     if(CLOCKFONT_MONO) {
       gfx.setTextColor(config.theme.clockbg, config.theme.background);
@@ -736,15 +838,16 @@ void ClockWidget::_printClock(bool force){
   }
   gfx.setTextSize(Clock_GFXfontPtr==nullptr?TIME_SIZE:1);
   gfx.setFont(Clock_GFXfontPtr);
+  bool dotsNow = dots;
+  if(toggleDots) dots = !dots;
   #ifndef DSP_OLED
-  gfx.setTextColor(dots ? config.theme.clock : (CLOCKFONT_MONO?config.theme.clockbg:config.theme.background), config.theme.background);
+  gfx.setTextColor(dotsNow ? config.theme.clock : (CLOCKFONT_MONO?config.theme.clockbg:config.theme.background), config.theme.background);
   #else
   if(clockInTitle)
-    gfx.setTextColor(dots ? config.theme.meta:config.theme.metabg, config.theme.metabg);
+    gfx.setTextColor(dotsNow ? config.theme.meta:config.theme.metabg, config.theme.metabg);
   else
-    gfx.setTextColor(dots ? config.theme.clock:config.theme.background, config.theme.background);
+    gfx.setTextColor(dotsNow ? config.theme.clock:config.theme.background, config.theme.background);
   #endif
-  dots=!dots;
   gfx.setCursor(_left()+_dotsleft, _top());
   gfx.print(":");
   gfx.setFont();
@@ -760,6 +863,219 @@ void ClockWidget::_clearClock(){
   dsp.fillRect(_left(), _top()-_timeheight, _clockwidth, _clockheight+1, config.theme.background);
 #else
   dsp.fillRect(_left(), _top(), _clockwidth+1, _clockheight+1, config.theme.background);
+#endif
+}
+
+void ClockWidget::startScreensaver(){
+#ifdef PSFBUFFER
+  if(_animating) return;
+  _getTimeBounds();
+  int16_t minX, maxX, minY, maxY;
+  _getAnimBounds(minX, maxX, minY, maxY);
+  long spanX = (long)maxX - minX;
+  long spanY = (long)maxY - minY;
+  _animX = (int16_t)(minX + (spanX > 0 ? random(spanX + 1) : 0));
+  _animY = (int16_t)(minY + (spanY > 0 ? random(spanY + 1) : 0));
+  _animVX = (int16_t)((1 + random(0, 2)) * 256);   // Q8 units
+  _animVY = (int16_t)((1 + random(0, 2)) * 256);
+  if(random(0, 2)) _animVX = -_animVX;
+  if(random(0, 2)) _animVY = -_animVY;
+  _animAccX = _animAccY = 0;
+  if(maxX <= minX) _animVX = 0;
+  if(maxY <= minY) _animVY = 0;
+  _config.left = (uint16_t)_animX;
+  _config.top = (uint16_t)_animY;
+  _moved = true;
+  _getTimeBounds();
+  if(_fb && !_fb->ready()) {
+    _fb->begin(&dsp, _clockleft, _config.top - _timeheight, _clockwidth, _clockheight + 1, config.theme.background, true);
+    if(!_fb->ready()) {
+      Serial.printf("##[WARN]#\tscreensaver clock framebuffer allocation failed (%ux%u), free heap: %u\n",
+                    (unsigned)_clockwidth, (unsigned)(_clockheight + 1), (unsigned)ESP.getFreeHeap());
+    }
+  } else if(_fb) {
+    _fb->setPosition(_clockleft, _config.top - _timeheight);
+  }
+  _animLast = millis();
+  _animTransferUs = 0;
+  _animating = true;
+#endif
+}
+
+void ClockWidget::stopScreensaver(){
+  _animating = false;
+#ifdef PSFBUFFER
+  if(_fb && _fb->ready() && !psramInit()) {
+    _fb->freeBuffer();
+  }
+#endif
+}
+
+void ClockWidget::_getAnimBounds(int16_t &minX, int16_t &maxX, int16_t &minY, int16_t &maxY){
+  int16_t screenW = (int16_t)dsp.width();
+  int16_t screenH = (int16_t)dsp.height();
+  int16_t cw = (int16_t)_clockwidth;
+  int16_t offsetX = 0;
+  if(_config.align == WA_CENTER) offsetX = (screenW - cw) / 2;
+  minX = (int16_t)TFT_FRAMEWDT - offsetX;
+  maxX = screenW - cw - (int16_t)TFT_FRAMEWDT - offsetX;
+  if(maxX < minX) {
+    minX = maxX = (int16_t)((screenW - cw) / 2) - offsetX;
+  }
+#if TIME_SIZE<19
+  minY = (int16_t)TFT_FRAMEWDT;
+  maxY = screenH - (int16_t)(TIME_SIZE * CHARHEIGHT) - (int16_t)TFT_FRAMEWDT;
+#else
+  minY = (int16_t)(TFT_FRAMEWDT + TIME_SIZE);
+  maxY = screenH - (int16_t)dateSize() - (int16_t)(TFT_FRAMEWDT * 2);
+#endif
+  if(maxY < minY) minY = maxY = 0;
+}
+
+void ClockWidget::_moveAnimated(uint16_t x, uint16_t y){
+  if(!_active || _locked) return;
+  _moved = true;
+#ifdef PSFBUFFER
+  if(_fb && _fb->ready()) {
+    int16_t oldX = _fb->x();
+    int16_t oldY = _fb->y();
+    int16_t w = _fb->width();
+    int16_t h = _fb->height();
+    _config.left = x;
+    _config.top = y;
+    _getTimeBounds();
+    int16_t newX = (int16_t)_clockleft;
+    int16_t newY = (int16_t)_config.top - (int16_t)_timeheight;
+    if(newX == oldX && newY == oldY) return;
+    int16_t oldBottom = oldY + h;
+    int16_t newRight = newX + w;
+    int16_t newBottom = newY + h;
+    uint16_t bg = config.theme.background;
+    // Clear only the parts of the old rectangle that are not covered by the
+    // new opaque clock buffer. This avoids the blank frame/flicker.
+    if(newY > oldY) {
+      dsp.fillRect(oldX, oldY, w, min<int16_t>(newY - oldY, h), bg);
+    } else if(newY < oldY) {
+      dsp.fillRect(oldX, newBottom, w, min<int16_t>(oldY - newY, h), bg);
+    }
+    int16_t overlapTop = max<int16_t>(oldY, newY);
+    int16_t overlapBottom = min<int16_t>(oldBottom, newBottom);
+    if(overlapBottom > overlapTop) {
+      if(newX > oldX) {
+        dsp.fillRect(oldX, overlapTop, min<int16_t>(newX - oldX, w), overlapBottom - overlapTop, bg);
+      } else if(newX < oldX) {
+        dsp.fillRect(newRight, overlapTop, min<int16_t>(oldX - newX, w), overlapBottom - overlapTop, bg);
+      }
+    }
+    _fb->setPosition(newX, newY);
+    // The current clock image is already stored in the framebuffer; updating
+    // the window position and pushing the existing buffer avoids clearing and
+    // re-rendering the whole clock at every animation step.
+    uint32_t t0 = micros();
+    _fb->display();
+    _animTransferUs = micros() - t0;
+    return;
+  }
+#endif
+  _clearClock();              // fallback without framebuffer
+  _config.left = x;
+  _config.top = y;
+  _printClock(true, false);
+}
+
+void ClockWidget::_deflectAfterBounce(bool hitX, bool hitY){
+  if(!hitX && !hitY) return;
+  if(_animVX == 0 && _animVY == 0) return;
+  int8_t signX = _animVX > 0 ? 1 : (_animVX < 0 ? -1 : 0);
+  int8_t signY = _animVY > 0 ? 1 : (_animVY < 0 ? -1 : 0);
+  int deg = (int)random(1, SCREENSAVER_CLOCK_BOUNCE_JITTER_DEG + 1);
+  if(random(0, 2)) deg = -deg;
+  float vx = (float)_animVX;
+  float vy = (float)_animVY;
+  float a = (float)deg * 0.0174532925f;
+  float c = cosf(a);
+  float s = sinf(a);
+  float nvx = vx * c - vy * s;
+  float nvy = vx * s + vy * c;
+  float mag = sqrtf(vx * vx + vy * vy);
+  // Keep a small component on both axes so the clock never slides along a
+  // single edge/axis forever, then restore the original speed magnitude.
+  float minComp = mag * 0.15f;
+  if(fabsf(nvx) < minComp) nvx = nvx < 0 ? -minComp : minComp;
+  if(fabsf(nvy) < minComp) nvy = nvy < 0 ? -minComp : minComp;
+  float nmag = sqrtf(nvx * nvx + nvy * nvy);
+  if(nmag > 0.001f) {
+    nvx = nvx * mag / nmag;
+    nvy = nvy * mag / nmag;
+  }
+  // After a wall hit the reflected component must still point into the screen.
+  if(hitX && signX != 0 && ((signX > 0 && nvx < 0) || (signX < 0 && nvx > 0))) nvx = -nvx;
+  if(hitY && signY != 0 && ((signY > 0 && nvy < 0) || (signY < 0 && nvy > 0))) nvy = -nvy;
+  _animVX = (int16_t)lroundf(nvx);
+  _animVY = (int16_t)lroundf(nvy);
+  if(_animVX == 0 && signX != 0) _animVX = signX;
+  if(_animVY == 0 && signY != 0) _animVY = signY;
+}
+
+void ClockWidget::_animate(uint16_t elapsedMs){
+#ifdef PSFBUFFER
+  if(elapsedMs < 1) elapsedMs = 1;
+  int16_t minX, maxX, minY, maxY;
+  _getAnimBounds(minX, maxX, minY, maxY);
+  if(_animX < minX) { _animX = minX; if(_animVX < 0) _animVX = -_animVX; }
+  if(_animX > maxX) { _animX = maxX; if(_animVX > 0) _animVX = -_animVX; }
+  if(_animY < minY) { _animY = minY; if(_animVY < 0) _animVY = -_animVY; }
+  if(_animY > maxY) { _animY = maxY; if(_animVY > 0) _animVY = -_animVY; }
+  if(maxX <= minX) _animVX = 0;
+  if(maxY <= minY) _animVY = 0;
+
+  // Speed is normalized by the display diagonal (reference 320x240,
+  // speed 5 = previous 1-2 px per 40 ms step) and scaled by the configured
+  // 1..10 speed, using Q8 fixed-point velocity for smooth sub-pixel moves.
+  int32_t diag = (int32_t)sqrtf((float)dsp.width() * dsp.width() + (float)dsp.height() * dsp.height());
+  if(diag < 1) diag = 1;
+  uint8_t speed = config.store.screensaverClockSpeed;
+  if(speed < 1) speed = 1;
+  if(speed > 10) speed = 10;
+  int32_t baseQ8 = (int32_t)((int64_t)diag * speed * 256 * elapsedMs / (400 * 5 * 40));
+  if(baseQ8 < 1) baseQ8 = 1;
+  _animAccX += (int32_t)(((int32_t)_animVX * baseQ8) >> 8);
+  _animAccY += (int32_t)(((int32_t)_animVY * baseQ8) >> 8);
+  int16_t dx = (int16_t)(_animAccX >> 8);
+  int16_t dy = (int16_t)(_animAccY >> 8);
+  _animAccX -= (int32_t)(dx << 8);
+  _animAccY -= (int32_t)(dy << 8);
+
+  int16_t nx = _animX + dx;
+  int16_t ny = _animY + dy;
+  bool hitX = false, hitY = false;
+  if(nx < minX) { nx = minX; hitX = true; }
+  else if(nx > maxX) { nx = maxX; hitX = true; }
+  if(ny < minY) { ny = minY; hitY = true; }
+  else if(ny > maxY) { ny = maxY; hitY = true; }
+  if(hitX) _animVX = -_animVX;
+  if(hitY) _animVY = -_animVY;
+  _deflectAfterBounce(hitX, hitY);
+  if(nx == _animX && ny == _animY) return;
+  _animX = nx;
+  _animY = ny;
+  _moveAnimated((uint16_t)_animX, (uint16_t)_animY);
+#endif
+}
+
+void ClockWidget::loop(){
+#ifdef PSFBUFFER
+  if(!_active || _locked || !_animating) return;
+  uint32_t now = millis();
+  uint32_t minStep = SCREENSAVER_CLOCK_STEP_MS;
+  uint32_t transferGuard = ((_animTransferUs + 999) / 1000) * SCREENSAVER_CLOCK_FRAME_GUARD;
+  if(transferGuard > minStep) minStep = transferGuard;
+  if(minStep > 150) minStep = 150;
+  uint32_t elapsed = now - _animLast;
+  if(elapsed < minStep) return;
+  _animLast = now;
+  if(elapsed > 200) elapsed = 200;
+  _animate((uint16_t)elapsed);
 #endif
 }
 
@@ -788,7 +1104,9 @@ void ClockWidget::_clear(){
 }
 #else //#ifndef DSP_LCD
 
-void ClockWidget::_printClock(bool force){
+void ClockWidget::_printClock(bool force, bool clear, bool toggleDots){
+  (void)clear;
+  (void)toggleDots;
   strftime(_timebuffer, sizeof(_timebuffer), "%H:%M", &network.timeinfo);
   if(force){
     dsp.setCursor(dsp.width()-5, 0);
@@ -800,6 +1118,9 @@ void ClockWidget::_printClock(bool force){
 
 void ClockWidget::_clearClock(){}
 
+void ClockWidget::startScreensaver(){}
+void ClockWidget::stopScreensaver(){}
+void ClockWidget::loop(){}
 void ClockWidget::draw(bool force){
   if(!_active) return;
   _printClock(true);

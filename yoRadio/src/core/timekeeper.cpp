@@ -3,12 +3,14 @@
 #include "timekeeper.h"
 #include "config.h"
 #include "network.h"
+#include <WiFiClient.h>
 #include "display.h"
 #include "player.h"
 #include "netserver.h"
 #include "rtcsupport.h"
 #include "../displays/tools/l10n.h"
 #include "../pluginsManager/pluginsManager.h"
+#include "diagnostics.h"
 #ifdef USE_NEXTION
 #include "../displays/nextion.h"
 #endif
@@ -46,20 +48,19 @@
 #endif
 
 TimeKeeper timekeeper;
+static TaskHandle_t _syncTaskHandle = NULL;
 
 void _syncTask(void *pvParameters) {
-  if (timekeeper.forceWeather && timekeeper.forceTimeSync) {
-    timekeeper.timeTask();
-    timekeeper.weatherTask();
-  } 
-  else if (timekeeper.forceWeather) {
-    timekeeper.weatherTask();
+  (void)pvParameters;
+  diagRegisterTask("syncTask");
+  for (;;) {
+    ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
+    bool doWeather = timekeeper.forceWeather;
+    bool doTime = timekeeper.forceTimeSync;
+    if (doTime) timekeeper.timeTask();
+    if (doWeather) timekeeper.weatherTask();
+    timekeeper.busy = false;
   }
-  else if (timekeeper.forceTimeSync) {
-    timekeeper.timeTask();
-  }
-  timekeeper.busy = false;
-  vTaskDelete(NULL);
 }
 
 TimeKeeper::TimeKeeper(){
@@ -118,6 +119,13 @@ bool TimeKeeper::loop1(){ // core1 (player)
     _upSDPos();
     _returnPlayer();
     _doAfterWait();
+#if STACK_DIAG
+    static uint32_t _lastStackLog = 0;
+    if (currentTime - _lastStackLog >= 30000) {
+      _lastStackLog = currentTime;
+      diagLogStacks();
+    }
+#endif
   }
   if (currentTime - _last2s >= 2000) { // 2sec
     _last2s = currentTime;
@@ -140,16 +148,22 @@ bool TimeKeeper::loop1(){ // core1 (player)
   }
   if (!busy && (forceWeather || forceTimeSync) && network.status == CONNECTED) {
     busy = true;
-    //config.setTimeConf();
-    xTaskCreatePinnedToCore(
-      _syncTask,
-      "syncTask",
-      SYNC_STACK_SIZE,
-      NULL,           // Params
-      SYNC_TASK_PRIORITY,
-      NULL,           // Descriptor
-      SYNC_TASK_CORE
-    );
+    if (_syncTaskHandle == NULL) {
+      xTaskCreatePinnedToCore(
+        _syncTask,
+        "syncTask",
+        SYNC_STACK_SIZE,
+        NULL,
+        SYNC_TASK_PRIORITY,
+        &_syncTaskHandle,
+        SYNC_TASK_CORE
+      );
+    }
+    if (_syncTaskHandle != NULL) {
+      xTaskNotifyGive(_syncTaskHandle);
+    } else {
+      busy = false;
+    }
   }
   
   return true; // just in case
@@ -222,9 +236,6 @@ void TimeKeeper::_upRSSI(){
     netserver.requestOnChange(NRSSI, 0);
     if(display.ready()) display.putRequest(DSPRSSI, netserver.getRSSI());
   }
-#ifdef USE_SD
-  if(display.mode()!=SDCHANGE) player.sendCommand({PR_CHECKSD, 0});
-#endif
   player.sendCommand({PR_VUTONUS, 0});
 }
 
@@ -235,7 +246,13 @@ void TimeKeeper::_upSDPos(){
 void TimeKeeper::timeTask(){
   static uint8_t tsFailCnt = 0;
   config.waitConnection();
-  if(getLocalTime(&network.timeinfo)){
+  // getLocalTime() fills the target struct on every polling iteration even
+  // before SNTP sync (epoch 0 -> 03:00 in UTC+3). Use a local copy and update
+  // network.timeinfo only after a valid time is received, so the display keeps
+  // showing 00:00 instead of the epoch/timezone artifact until sync.
+  struct tm ti = {};
+  if(getLocalTime(&ti)){
+    network.timeinfo = ti;
     tsFailCnt = 0;
     forceTimeSync = false;
     mktime(&network.timeinfo);
@@ -262,109 +279,124 @@ void TimeKeeper::weatherTask(){
 
 bool _getWeather() {
 #if (DSP_MODEL!=DSP_DUMMY || defined(USE_NEXTION)) && !defined(HIDE_WEATHER)
-  static AsyncClient * weatherClient = NULL;
   static const char* host = "api.openweathermap.org";
-  if(weatherClient) return false;
-  weatherClient = new AsyncClient();
-  if(!weatherClient) return false;
+  if(!timekeeper.weatherBuf) return false;
 
-  weatherClient->onError([](void * arg, AsyncClient * client, int error){
-    Serial.println("##WEATHER###: connection error");
-    weatherClient = NULL;
-    delete client;
-  }, NULL);
-
-  weatherClient->onConnect([](void * arg, AsyncClient * client){
-    weatherClient->onError(NULL, NULL);
-    weatherClient->onDisconnect([](void * arg, AsyncClient * c){ weatherClient = NULL; delete c; }, NULL);
-    
-    char httpget[250] = {0};
-    sprintf(httpget, "GET /data/2.5/weather?lat=%s&lon=%s&units=%s&lang=%s&appid=%s HTTP/1.1\r\nHost: %s\r\nConnection: close\r\n\r\n", config.store.weatherlat, config.store.weatherlon, LANG::weatherUnits, LANG::weatherLang, config.store.weatherkey, host);
-    client->write(httpget);
-    
-    client->onData([](void * arg, AsyncClient * c, void * data, size_t len){
-      uint8_t * d = (uint8_t*)data;
-      const char *bodyStart = strstr((const char*)d, "\r\n\r\n");
-      if (bodyStart != NULL) {
-        bodyStart += 4;
-        size_t bodyLen = len - (bodyStart - (const char*)d);
-        char line[bodyLen+1];
-        memcpy(line, bodyStart, bodyLen);
-        line[bodyLen] = '\0';
-        /* parse it */
-        char *cursor;
-        char desc[120], icon[5];
-        float tempf, tempfl, wind_speed;
-        int hum, press, wind_deg;
-        bool result = true;
-
-        cursor = strstr(line, "\"description\":\"");
-        if (cursor) { sscanf(cursor, "\"description\":\"%119[^\"]", desc); }else{ Serial.println("##WEATHER###: description not found !"); result=false; }
-        cursor = strstr(line, "\"icon\":\"");
-        if (cursor) { sscanf(cursor, "\"icon\":\"%4[^\"]", icon); }else{ Serial.println("##WEATHER###: icon not found !"); result=false; }
-        cursor = strstr(line, "\"temp\":");
-        if (cursor) { sscanf(cursor, "\"temp\":%f", &tempf); }else{ Serial.println("##WEATHER###: temp not found !"); result=false; }
-        cursor = strstr(line, "\"pressure\":");
-        if (cursor) { sscanf(cursor, "\"pressure\":%d", &press); }else{ Serial.println("##WEATHER###: pressure not found !"); result=false; }
-        cursor = strstr(line, "\"humidity\":");
-        if (cursor) { sscanf(cursor, "\"humidity\":%d", &hum); }else{ Serial.println("##WEATHER###: humidity not found !"); result=false; }
-        cursor = strstr(line, "\"feels_like\":");
-        if (cursor) { sscanf(cursor, "\"feels_like\":%f", &tempfl); }else{ Serial.println("##WEATHER###: feels_like not found !"); result=false; }
-        cursor = strstr(line, "\"grnd_level\":");
-        if (cursor) { sscanf(cursor, "\"grnd_level\":%d", &press); }
-        cursor = strstr(line, "\"speed\":");
-        if (cursor) { sscanf(cursor, "\"speed\":%f", &wind_speed); }else{ Serial.println("##WEATHER###: wind speed not found !"); result=false; }
-        cursor = strstr(line, "\"deg\":");
-        if (cursor) { sscanf(cursor, "\"deg\":%d", &wind_deg); }else{ Serial.println("##WEATHER###: wind deg not found !"); result=false; }
-        press = press / 1.333;
-
-        if(!result) return;
-
-        #ifdef USE_NEXTION
-          nextion.putcmdf("press_txt.txt=\"%dmm\"", press);
-          nextion.putcmdf("hum_txt.txt=\"%d%%\"", hum);
-          char cmd[30];
-          snprintf(cmd, sizeof(cmd)-1,"temp_txt.txt=\"%.1f\"", tempf);
-          nextion.putcmd(cmd);
-          int iconofset;
-          if(strstr(icon,"01")!=NULL)      iconofset = 0;
-          else if(strstr(icon,"02")!=NULL) iconofset = 1;
-          else if(strstr(icon,"03")!=NULL) iconofset = 2;
-          else if(strstr(icon,"04")!=NULL) iconofset = 3;
-          else if(strstr(icon,"09")!=NULL) iconofset = 4;
-          else if(strstr(icon,"10")!=NULL) iconofset = 5;
-          else if(strstr(icon,"11")!=NULL) iconofset = 6;
-          else if(strstr(icon,"13")!=NULL) iconofset = 7;
-          else if(strstr(icon,"50")!=NULL) iconofset = 8;
-          else                             iconofset = 9;
-          nextion.putcmd("cond_img.pic", 50+iconofset);
-          nextion.weatherVisible(1);
-        #endif
-        
-        Serial.printf("##WEATHER###: description: %s, temp:%.1f C, pressure:%dmmHg, humidity:%d%%, wind: %d\n", desc, tempf, press, hum, (int)(wind_deg/22.5));
-        #ifdef WEATHER_FMT_SHORT
-        sprintf(timekeeper.weatherBuf, weatherFmt, tempf, press, hum);
-        #else
-          #if EXT_WEATHER
-            sprintf(timekeeper.weatherBuf, LANG::weatherFmt, desc, tempf, tempfl, press, hum, wind_speed, LANG::wind[(int)(wind_deg/22.5)]);
-          #else
-            sprintf(timekeeper.weatherBuf, LANG::weatherFmt, desc, tempf, press, hum);
-          #endif
-        #endif
-        display.putRequest(NEWWEATHER);
-      } else {
-        Serial.println("##WEATHER###: weather not found !");
-      }
-    }, NULL); // <-- client->onData
-  }, NULL); // <-- weatherClient->onConnect
-  config.waitConnection();
-  if(!weatherClient->connect(host, 80)){
-    Serial.println("##WEATHER###: connection failed");
-    AsyncClient * client = weatherClient;
-    weatherClient = NULL;
-    delete client;
+  char httpget[256];
+  int reqLen = snprintf(httpget, sizeof(httpget),
+    "GET /data/2.5/weather?lat=%s&lon=%s&units=%s&lang=%s&appid=%s HTTP/1.1\r\nHost: %s\r\nConnection: close\r\n\r\n",
+    config.store.weatherlat, config.store.weatherlon, LANG::weatherUnits, LANG::weatherLang,
+    config.store.weatherkey, host);
+  if(reqLen <= 0 || reqLen >= (int)sizeof(httpget)) {
+    Serial.println("##WEATHER###: request too long");
+    return false;
   }
 
+  config.waitConnection();
+  WiFiClient weatherClient;
+  if(!weatherClient.connect(host, 80, 3000)) {
+    Serial.println("##WEATHER###: connection failed");
+    return true;
+  }
+  weatherClient.print(httpget);
+
+  const size_t maxResponse = 4096;
+  char* response = (char*)malloc(maxResponse);
+  if(!response) {
+    weatherClient.stop();
+    return false;
+  }
+  size_t len = 0;
+  uint32_t started = millis();
+  while(len < maxResponse - 1 && (millis() - started) < 5000) {
+    int available = weatherClient.available();
+    if(available > 0) {
+      size_t room = maxResponse - 1 - len;
+      int want = available < (int)room ? available : (int)room;
+      int got = weatherClient.read((uint8_t*)response + len, want);
+      if(got > 0) len += (size_t)got;
+    } else {
+      if(!weatherClient.connected()) break;
+      vTaskDelay(pdMS_TO_TICKS(10));
+    }
+  }
+  weatherClient.stop();
+  response[len] = 0;
+
+  char* bodyStart = strstr(response, "\r\n\r\n");
+  if(bodyStart == NULL) {
+    Serial.println(len ? "##WEATHER###: weather not found !" : "##WEATHER###: connection error");
+    free(response);
+    return true;
+  }
+  bodyStart += 4;
+
+  char *cursor;
+  char desc[120] = {0}, icon[5] = {0};
+  float tempf = 0, tempfl = 0, wind_speed = 0;
+  int hum = 0, press = 0, wind_deg = 0;
+  bool result = true;
+
+  cursor = strstr(bodyStart, "\"description\":\"");
+  if (cursor) { sscanf(cursor, "\"description\":\"%119[^\"]", desc); } else { Serial.println("##WEATHER###: description not found !"); result=false; }
+  cursor = strstr(bodyStart, "\"icon\":\"");
+  if (cursor) { sscanf(cursor, "\"icon\":\"%4[^\"]", icon); } else { Serial.println("##WEATHER###: icon not found !"); result=false; }
+  cursor = strstr(bodyStart, "\"temp\":");
+  if (cursor) { sscanf(cursor, "\"temp\":%f", &tempf); } else { Serial.println("##WEATHER###: temp not found !"); result=false; }
+  cursor = strstr(bodyStart, "\"pressure\":");
+  if (cursor) { sscanf(cursor, "\"pressure\":%d", &press); } else { Serial.println("##WEATHER###: pressure not found !"); result=false; }
+  cursor = strstr(bodyStart, "\"humidity\":");
+  if (cursor) { sscanf(cursor, "\"humidity\":%d", &hum); } else { Serial.println("##WEATHER###: humidity not found !"); result=false; }
+  cursor = strstr(bodyStart, "\"feels_like\":");
+  if (cursor) { sscanf(cursor, "\"feels_like\":%f", &tempfl); } else { Serial.println("##WEATHER###: feels_like not found !"); result=false; }
+  cursor = strstr(bodyStart, "\"grnd_level\":");
+  if (cursor) { sscanf(cursor, "\"grnd_level\":%d", &press); }
+  cursor = strstr(bodyStart, "\"speed\":");
+  if (cursor) { sscanf(cursor, "\"speed\":%f", &wind_speed); } else { Serial.println("##WEATHER###: wind speed not found !"); result=false; }
+  cursor = strstr(bodyStart, "\"deg\":");
+  if (cursor) { sscanf(cursor, "\"deg\":%d", &wind_deg); } else { Serial.println("##WEATHER###: wind deg not found !"); result=false; }
+  if(!result) {
+    free(response);
+    return true;
+  }
+  press = press / 1.333;
+  int windIdx = (int)(wind_deg / 22.5f);
+  if(windIdx < 0) windIdx = 0;
+  if(windIdx > 16) windIdx = 16;
+
+  #ifdef USE_NEXTION
+    nextion.putcmdf("press_txt.txt=\"%dmm\"", press);
+    nextion.putcmdf("hum_txt.txt=\"%d%%\"", hum);
+    char cmd[30];
+    snprintf(cmd, sizeof(cmd)-1,"temp_txt.txt=\"%.1f\"", tempf);
+    nextion.putcmd(cmd);
+    int iconofset;
+    if(strstr(icon,"01")!=NULL)      iconofset = 0;
+    else if(strstr(icon,"02")!=NULL) iconofset = 1;
+    else if(strstr(icon,"03")!=NULL) iconofset = 2;
+    else if(strstr(icon,"04")!=NULL) iconofset = 3;
+    else if(strstr(icon,"09")!=NULL) iconofset = 4;
+    else if(strstr(icon,"10")!=NULL) iconofset = 5;
+    else if(strstr(icon,"11")!=NULL) iconofset = 6;
+    else if(strstr(icon,"13")!=NULL) iconofset = 7;
+    else if(strstr(icon,"50")!=NULL) iconofset = 8;
+    else                             iconofset = 9;
+    nextion.putcmd("cond_img.pic", 50+iconofset);
+    nextion.weatherVisible(1);
+  #endif
+
+  Serial.printf("##WEATHER###: description: %s, temp:%.1f C, pressure:%dmmHg, humidity:%d%%, wind: %d\n", desc, tempf, press, hum, (int)(wind_deg/22.5));
+  #ifdef WEATHER_FMT_SHORT
+    snprintf(timekeeper.weatherBuf, WEATHER_STRING_L, LANG::weatherFmt, tempf, press, hum);
+  #else
+    #if EXT_WEATHER
+      snprintf(timekeeper.weatherBuf, WEATHER_STRING_L, LANG::weatherFmt, desc, tempf, tempfl, press, hum, wind_speed, LANG::wind[windIdx]);
+    #else
+      snprintf(timekeeper.weatherBuf, WEATHER_STRING_L, LANG::weatherFmt, desc, tempf, press, hum);
+    #endif
+  #endif
+  display.putRequest(NEWWEATHER);
+  free(response);
   return true;
 #endif // if (DSP_MODEL!=DSP_DUMMY || defined(USE_NEXTION)) && !defined(HIDE_WEATHER)
   return false;

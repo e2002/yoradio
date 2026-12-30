@@ -21,6 +21,7 @@
 #include "ESPAsyncWebServer.h"
 #include "WebResponseImpl.h"
 #include "cbuf.h"
+#include "../core/storage.h"
 
 // Since ESP8266 does not link memchr by default, here's its implementation.
 void* memchr(void* ptr, int ch, size_t count)
@@ -478,6 +479,7 @@ size_t AsyncAbstractResponse::_fillBufferAndProcessTemplates(uint8_t* data, size
  * */
 
 AsyncFileResponse::~AsyncFileResponse(){
+  StorageGuard _fs;
   if(_content)
     _content.close();
 }
@@ -505,6 +507,7 @@ void AsyncFileResponse::_setContentType(const String& path){
 }
 
 AsyncFileResponse::AsyncFileResponse(FS &fs, const String& path, const String& contentType, bool download, AwsTemplateProcessor callback): AsyncAbstractResponse(callback){
+  StorageGuard _fs;
   _code = 200;
   _path = path;
 
@@ -539,6 +542,7 @@ AsyncFileResponse::AsyncFileResponse(FS &fs, const String& path, const String& c
 }
 
 AsyncFileResponse::AsyncFileResponse(File content, const String& path, const String& contentType, bool download, AwsTemplateProcessor callback): AsyncAbstractResponse(callback){
+  StorageGuard _fs;
   _code = 200;
   _path = path;
 
@@ -570,6 +574,7 @@ AsyncFileResponse::AsyncFileResponse(File content, const String& path, const Str
 }
 
 size_t AsyncFileResponse::_fillBuffer(uint8_t *data, size_t len){
+  StorageGuard _fs;
   return _content.read(data, len);
 }
 

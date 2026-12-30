@@ -30,7 +30,7 @@
   #define ESP_ARDUINO_3 1
 #endif
 
-#define CONFIG_VERSION  5
+#define CONFIG_VERSION  6
 
 enum playMode_e      : uint8_t  { PM_WEB=0, PM_SDCARD=1 };
 
@@ -133,6 +133,7 @@ struct config_t
   uint16_t  timeSyncInterval;
   uint16_t  timeSyncIntervalRTC;
   uint16_t  weatherSyncInterval;
+  uint8_t   screensaverClockSpeed;
 };
 
 #if IR_PIN!=255
@@ -201,10 +202,10 @@ class Config {
     void setTitle(const char* title);
     void setStation(const char* station);
     void escapeQuotes(const char* input, char* output, size_t maxLen);
-    bool parseCSV(const char* line, char* name, char* url, int &ovol);
-    bool parseJSON(const char* line, char* name, char* url, int &ovol);
+    bool parseCSV(const char* line, char* name, size_t nameSize, char* url, size_t urlSize, int &ovol);
+    bool parseJSON(const char* line, char* name, size_t nameSize, char* url, size_t urlSize, int &ovol);
     bool parseWsCommand(const char* line, char* cmd, char* val, uint8_t cSize);
-    bool parseSsid(const char* line, char* ssid, char* pass);
+    bool parseSsid(const char* line, char* ssid, size_t ssidSize, char* pass, size_t passSize);
     bool loadStation(uint16_t station);
     bool initNetwork();
     bool saveWifi();
@@ -243,6 +244,7 @@ class Config {
     void setScreensaverPlayingEnabled(bool val);
     void setScreensaverPlayingTimeout(uint16_t val);
     void setScreensaverPlayingBlank(bool val);
+    void setScreensaverClockSpeed(uint8_t val);
     void setSntpOne(const char *val);
     void setShowweather(bool val);
     void setWeatherKey(const char *val);
@@ -265,18 +267,21 @@ class Config {
     template <typename T>
     void saveValue(T *field, const T &value, bool commit=true, bool force=false){
       if(*field == value && !force) return;
-      *field = value;
       size_t address = getAddr(field);
+      if(address + sizeof(T) > EEPROM_SIZE) return;
+      *field = value;
       EEPROM.put(address, value);
       if(commit)
         EEPROM.commit();
     }
     void saveValue(char *field, const char *value, size_t N, bool commit=true, bool force=false) {
-      if (strcmp(field, value) == 0 && !force) return;
-      strlcpy(field, value, N);
+      if (N == 0 || (strcmp(field, value) == 0 && !force)) return;
       size_t address = getAddr(field);
-      size_t fieldlen = strlen(field);
-      for (size_t i = 0; i <=fieldlen ; i++) EEPROM.write(address + i, field[i]);
+      size_t valueLen = strlen(value);
+      if(valueLen + 1 > N) valueLen = N - 1;
+      if(address + valueLen + 1 > EEPROM_SIZE) return;
+      strlcpy(field, value, N);
+      for (size_t i = 0; i <= valueLen; i++) EEPROM.write(address + i, field[i]);
       if(commit)
         EEPROM.commit();
     }
@@ -300,9 +305,10 @@ class Config {
     void _initHW();
     bool _isFSempty();
     uint16_t _randomStation(){
+      uint16_t len = playlistLength();
+      if(len == 0) return 0;
       randomSeed(esp_random() ^ millis());
-      uint16_t station = random(1, store.countStation);
-      return station;
+      return (uint16_t)random(1, (long)len + 1);
     }
 };
 

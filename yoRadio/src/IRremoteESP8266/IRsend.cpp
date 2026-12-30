@@ -1,3 +1,5 @@
+#include "../core/irmode.h"
+#if !defined(IRREMOTE_MIN)
 // Copyright 2009 Ken Shirriff
 // Copyright 2015 Mark Szabo
 // Copyright 2017,2019 David Conran
@@ -1439,3 +1441,5 @@ bool IRsend::send(const decode_type_t type, const uint8_t *state,
   }
   return true;
 }
+
+#endif // !IRREMOTE_MIN

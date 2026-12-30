@@ -1,8 +1,6 @@
 #ifndef touchscreen_h
 #define touchscreen_h
 
-enum tsDirection_e { TSD_STAY, TSD_LEFT, TSD_RIGHT, TSD_UP, TSD_DOWN, TDS_REQUEST };
-
 class TouchScreen {
   public:
     TouchScreen() {}
@@ -10,11 +8,14 @@ class TouchScreen {
     void loop();
     void flip();
   private:
-    uint16_t _oldTouchX, _oldTouchY, _width, _height;
-    uint32_t _touchdelay;
+    uint16_t _width = 0, _height = 0;
+    uint16_t _downX = 0, _downY = 0;
+    uint32_t _downMs = 0;
+    uint32_t _touchdelay = 0;
+    bool _wasTouched = false;
     bool _checklpdelay(int m, uint32_t &tstamp);
-    tsDirection_e _tsDirection(uint16_t x, uint16_t y);
     bool _istouched();
+    void _handleTap(uint16_t x, uint16_t y);
 };
 
 extern TouchScreen touchscreen;

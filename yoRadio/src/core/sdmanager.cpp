@@ -10,6 +10,9 @@
 #include "sdmanager.h"
 #include "display.h"
 #include "player.h"
+#include "network.h"
+#include "storage.h"
+#include "diagnostics.h"
 
 #if defined(SD_SPIPINS) || SD_HSPI
 SPIClass  SDSPI(HSPI);
@@ -25,6 +28,7 @@ SPIClass  SDSPI(HSPI);
 SDManager sdman(FSImplPtr(new VFSImpl()));
 
 bool SDManager::start(){
+  StorageGuard _fs;
   ready = begin(SDC_CS, SDREALSPI, SDSPISPEED);
   vTaskDelay(10);
   if(!ready) ready = begin(SDC_CS, SDREALSPI, SDSPISPEED);
@@ -36,19 +40,39 @@ bool SDManager::start(){
 }
 
 void SDManager::stop(){
+  StorageGuard _fs;
   end();
   ready = false;
 }
-#include "diskio_impl.h"
-bool SDManager::cardPresent() {
 
-  if(!ready) return false;
-  if(sectorSize()<1) {
+bool SDManager::probe(){
+  StorageGuard _fs;
+  if(ready) {
+    if(cardPresent()) return true;
+    end();
+    ready = false;
+  }
+  if(begin(SDC_CS, SDREALSPI, SDSPISPEED)) {
+    ready = true;
+    if(cardPresent()) return true;
+    end();
+    ready = false;
     return false;
   }
-  uint8_t buff[sectorSize()] = { 0 };
+  ready = false;
+  return false;
+}
+#include "diskio_impl.h"
+bool SDManager::cardPresent() {
+  StorageGuard _fs;
+  if(!ready) return false;
+  size_t ss = sectorSize();
+  if(ss < 1 || ss > 512) {
+    return false;
+  }
+  uint8_t buff[512] = { 0 };
   bool bread = readRAW(buff, 1);
-  if(sectorSize()>0 && !bread) return false;
+  if(!bread) return false;
   return bread;
 }
 
@@ -62,12 +86,16 @@ bool SDManager::_checkNoMedia(const char* path){
 }
 
 bool SDManager::_endsWith (const char* base, const char* str) {
-  int slen = strlen(str) - 1;
-  const char *p = base + strlen(base) - 1;
-  while(p > base && isspace(*p)) p--;
-  p -= slen;
-  if (p < base) return false;
-  return (strncmp(p, str, slen) == 0);
+  if(base == NULL || str == NULL) return false;
+  size_t blen = strlen(base);
+  size_t slen = strlen(str);
+  if(slen == 0) return false;
+  while(blen > 0 && isspace((unsigned char)base[blen - 1])) blen--;
+  if(blen < slen) return false;
+  for(size_t i = 0; i < slen; i++){
+    if(tolower((unsigned char)base[blen - slen + i]) != tolower((unsigned char)str[i])) return false;
+  }
+  return true;
 }
 
 void SDManager::listSD(File &plSDfile, File &plSDindex, const char* dirname, uint8_t levels) {
@@ -85,7 +113,6 @@ void SDManager::listSD(File &plSDfile, File &plSDindex, const char* dirname, uin
     char* filePath;
     while (true) {
         vTaskDelay(2);
-        player.loop();
         bool isDir;
         String fileName = root.getNextFileName(&isDir);
         if (fileName.isEmpty()) break;
@@ -118,6 +145,7 @@ void SDManager::listSD(File &plSDfile, File &plSDindex, const char* dirname, uin
 }
 
 void SDManager::indexSDPlaylist() {
+  StorageGuard _fs;
   _sdFCount = 0;
   if(exists(PLAYLIST_SD_PATH)) remove(PLAYLIST_SD_PATH);
   if(exists(INDEX_SD_PATH)) remove(INDEX_SD_PATH);
@@ -133,6 +161,73 @@ void SDManager::indexSDPlaylist() {
   playlist.close();
   Serial.println();
   delay(50);
+}
+
+#ifndef SD_CARD_DETECT_INTERVAL_MS
+  #define SD_CARD_DETECT_INTERVAL_MS 1500
+#endif
+static void sdCardDetectTask(void *pvParameters) {
+  (void)pvParameters;
+  diagRegisterTask("sdDetect");
+  uint8_t pendingTarget = 0xFF;
+  uint8_t pendingTicks = 0;
+  bool wasPresent = false;
+  bool firstRun = true;
+  for (;;) {
+    vTaskDelay(pdMS_TO_TICKS(SD_CARD_DETECT_INTERVAL_MS));
+    if (display.mode() == UPDATING || display.mode() == SDCHANGE) continue;
+    if (pendingTarget != 0xFF) {
+      if ((uint8_t)config.getMode() == pendingTarget || ++pendingTicks > 20) {
+        pendingTarget = 0xFF;
+        pendingTicks = 0;
+      }
+      continue;
+    }
+    if (config.getMode() == PM_SDCARD) {
+      if (!sdman.ready) continue;
+      bool present = sdman.cardPresent();
+      if (firstRun) {
+        wasPresent = true;
+        firstRun = false;
+      }
+      if (!present) {
+        wasPresent = false;
+        pendingTarget = PM_WEB;
+        pendingTicks = 0;
+        player.sendCommand({PR_CHANGEMODE, PM_WEB});
+      } else {
+        wasPresent = true;
+      }
+    } else {
+#if SD_AUTOPLAY
+      if (network.status == CONNECTED) {
+        bool present = sdman.probe();
+        if (firstRun) {
+          // Keep the saved mode after boot regardless of a card already
+          // being inserted. Auto-switch only on a later insert/eject event.
+          wasPresent = present;
+          firstRun = false;
+        } else if (present && !wasPresent) {
+          wasPresent = true;
+          pendingTarget = PM_SDCARD;
+          pendingTicks = 0;
+          player.sendCommand({PR_CHANGEMODE, PM_SDCARD});
+        } else if (!present) {
+          wasPresent = false;
+        }
+      }
+#else
+      firstRun = false;
+#endif
+    }
+  }
+}
+
+void SDManager::startAutoDetect() {
+  static bool started = false;
+  if (started) return;
+  started = true;
+  xTaskCreatePinnedToCore(sdCardDetectTask, "sdDetect", 1024 * 3, NULL, 1, NULL, 0);
 }
 #endif
 

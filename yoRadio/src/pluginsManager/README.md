@@ -1,84 +1,81 @@
-# Plugin Class
+# Plugin system
 
-The `Plugin` class serves as a base class for creating plugins that hook into various system events.  
-To use it, inherit from `Plugin` and override the necessary virtual methods.  
-Examples of plugin usage can be found in the `examples/plugins` folder.
-Place your new class in the `src/plugins/<MyPlugin>` directory
----
+A plugin is a global singleton derived from `Plugin`. Arduino compiles all
+`.cpp` files under `src/`, so a plugin placed in
+`src/plugins/<MyPlugin>/` is picked up automatically — you do **not** need to
+include its header from `myoptions.h`.
 
-## Public Methods
+The `examples/plugins/HelloPlugin/` folder contains a ready-to-copy template;
+copy its files into `src/plugins/HelloPlugin/` (the include paths in the
+template are already relative to `src/plugins/<Name>/`).
 
-### Constructor
-`Plugin();`  
-Initializes the plugin when an instance is created.
+## Minimal plugin
 
----
+`src/plugins/HelloPlugin/HelloPlugin.h`:
 
-### Destructor
-`virtual ~Plugin();`  
-Cleans up resources when the plugin is destroyed.
+```cpp
+#pragma once
+#include "../../pluginsManager/pluginsManager.h"
 
----
+class HelloPlugin : public Plugin {
+ public:
+  void on_setup() override;
+  void on_start_play() override;
+  void on_ticker() override;
+};
+```
 
-## Virtual Methods (Override in derived classes)
+`src/plugins/HelloPlugin/HelloPlugin.cpp`:
 
-### `on_setup()`
-- **Description:** Called at the beginning of the sketch setup process.  
-- **Location:** `setup()`, `yoRadio.ino`.
+```cpp
+#include "HelloPlugin.h"
 
-### `on_end_setup()`
-- **Description:** Called at the end of the sketch setup process.  
-- **Location:** `setup()`, `yoRadio.ino`.
+void HelloPlugin::on_setup() {
+  Serial.println("[HelloPlugin] setup");
+}
 
-### `on_connect()`
-- **Description:** Triggered after a successful network connection.  
-- **Location:** `MyNetwork::begin()`, `yoRadio/src/core/network.cpp`.
+void HelloPlugin::on_start_play() {
+  Serial.println("[HelloPlugin] play");
+}
 
-### `on_start_play()`
-- **Description:** Triggered when playback starts.  
-- **Location:**  
-  - `Player::_play(uint16_t stationId)`, `yoRadio/src/core/player.cpp`.  
-  - `Player::browseUrl()`, `yoRadio/src/core/player.cpp`.
+void HelloPlugin::on_ticker() {
+  // called once per second
+}
 
-### `on_stop_play()`
-- **Description:** Triggered when playback stops.  
-- **Location:** `Player::_stop(bool alreadyStopped)`, `yoRadio/src/core/player.cpp`.
+YORADIO_REGISTER_PLUGIN(HelloPlugin);
+```
 
-### `on_track_change()`
-- **Description:** Triggered when the current track changes.  
-- **Location:** `Display::_title()`, `yoRadio/src/core/display.cpp`.
+`YORADIO_REGISTER_PLUGIN(HelloPlugin)` creates one global instance; `Plugin`'s
+constructor registers it automatically. Calling `registerPlugin()` manually is
+still supported and duplicate registration is ignored. `MAX_PLUGINS`
+(default 16) can be overridden in `myoptions.h`.
 
-### `on_station_change()`
-- **Description:** Triggered when the current station changes.  
-- **Location:** `Player::loop()`, `yoRadio/src/core/player.cpp`.
+## Lifecycle and hooks
 
-### `on_display_queue(requestParams_t &request, bool &result)`
-- **Description:** Triggered when a command is dequeued for the display.  
-- **Parameters:**  
-  - `request`: Reference to a `requestParams_t` structure (defined in `yoRadio/src/core/common.h`).  
-  - `result`: Set to `false` to stop queue processing or `true` to continue.  
-- **Location:** `Display::loop()`, `yoRadio/src/core/display.cpp`.
+| Hook | Called from | When |
+|---|---|---|
+| `on_setup()` | `setup()` / core 1 | Before config/display/player init |
+| `on_end_setup()` | `setup()` / core 1 | At the end of setup (also in AP mode) |
+| `on_connect()` | network worker | After WiFi connection (normal and SD boot path) |
+| `on_start_play()` | player / core 1 | Playback starts |
+| `on_stop_play()` | player / core 1 | Playback stops |
+| `on_track_change()` | display / core 0 | Track title updated |
+| `on_station_change()` | player / core 1 | Station changed |
+| `on_display_queue(request, result)` | display / core 0 | Display queue item dequeued; set `result=false` to skip default handling |
+| `on_display_player()` | display / core 0 | Player screen shown |
+| `on_ticker()` | main loop / core 1 | Once per second |
+| `on_btn_click(btnid)` | main loop / core 1 | Button/encoder click |
 
-### `on_display_player()`
-- **Description:** Triggered when the player UI is displayed.  
-- **Location:**  
-  - `Display::_start()`, `display.cpp`.  
-  - `Display::_swichMode(displayMode_e newmode)`, `yoRadio/src/core/display.cpp`.
+## Important notes
 
-### `on_ticker()`
-- **Description:** Triggered once every second.  
-- **Location:** `ticks()`, `yoRadio/src/core/network.cpp`.
-
-### `on_btn_click(controlEvt_e &btnid)`
-- **Description:** Triggered when a button is clicked.  
-- **Parameters:**  
-  - `btnid`: Reference to the button ID (defined in `yoRadio/src/core/common.h`).  
-- **Location:** `onBtnClick(int id)`, `yoRadio/src/core/controls.cpp`.
-
----
-
-## Protected Methods
-
-### `registerPlugin()`
-- **Description:** Registers the plugin with the plugin manager.
-
+- Plugin callbacks are serialized by a recursive mutex, but they may still be
+  invoked from different tasks (display core 0, player core 1, network worker).
+  Do not block for long inside hooks: audio/UI timing depends on the loop.
+- `on_display_queue` runs in the display task; keep it short and non-blocking.
+- If a plugin needs persistent state updated from multiple hooks, access it
+  under the manager lock (`pm.lock()` / `pm.unlock()`) or avoid cross-task
+  shared mutable state.
+- Plugins are destroyed automatically only if their object has automatic/static
+  lifetime (global instances are intended). Destructor calls `unregisterPlugin()`.
+- Keep plugin code in `.cpp` files under `src/plugins/<Name>/`; do not define
+  global plugin instances in headers included from multiple translation units.

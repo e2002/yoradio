@@ -9,8 +9,6 @@
 #ifndef _vs1053_ext
 #define _vs1053_ext
 
-#define VS1053VOLM 128        // 128 or 96 only
-#define VS1053VOL(v) (VS1053VOLM==128?log10(((float)v+1)) * 50.54571334 + 128:log10(((float)v+1)) * 64.54571334 + 96)
 
 
 #include "Arduino.h"
@@ -26,6 +24,10 @@
 #include "WiFiClientSecure.h"
 
 #include "vs1053b-patches-flac.h"
+
+#ifndef VS1053_DREQ_TIMEOUT_MS
+  #define VS1053_DREQ_TIMEOUT_MS 100
+#endif
 
 #if ESP_ARDUINO_VERSION >= ESP_ARDUINO_VERSION_VAL(3, 0, 0)
 #include "hal/gpio_ll.h"
@@ -99,6 +101,7 @@ public:
     uint32_t getWritePos();                     // write position relative to the beginning
     uint32_t getReadPos();                      // read position relative to the beginning
     void     resetBuffer();                     // restore defaults
+    bool     havePSRAM() { return m_f_psram; };
 
 protected:
     const size_t m_buffSizePSRAM    = 300000;   // most webstreams limit the advance to 100...300Kbytes
@@ -110,12 +113,13 @@ protected:
     size_t       m_dataLength       = 0;
     size_t       m_resBuffSizeRAM   = 4096;     // reserved buffspace, >= one mp3  frame
     size_t       m_resBuffSizePSRAM = 4096;
-    size_t       m_maxBlockSize     = 1600;
+    size_t       m_maxBlockSize     = 4096;
     uint8_t*     m_buffer           = NULL;
     uint8_t*     m_writePtr         = NULL;
     uint8_t*     m_readPtr          = NULL;
     uint8_t*     m_endPtr           = NULL;
-    bool         m_f_start          = true;
+    bool         m_f_isEmpty        = true;
+    bool         m_f_psram          = false;
 };
 //----------------------------------------------------------------------------------------------------------------------
 
@@ -142,8 +146,10 @@ private:
       ConnectParams(char* h, uint16_t p, Audio* a)
         : hostwoext(h), port(p), instance(a) {}
     };
-    volatile bool _connectionResult;
+    volatile bool _connectionResult = false;
+    volatile bool _connectTaskBusy = false;
     TaskHandle_t _connectTaskHandle = nullptr;
+    ConnectParams* _pendingConnect = nullptr;
     static void connectTask(void* pvParams);
     
 private:
@@ -192,7 +198,7 @@ private:
     SPISettings     VS1053_SPI_CTL;                 // SPI settings control mode
 
     char            chbuf[512];
-    char            m_lastHost[256];                // Store the last URL to a webstream
+    char            m_lastHost[512];                // Store the last URL to a webstream
     char*           m_playlistBuff = NULL;          // stores playlistdata
     uint8_t         m_codec = CODEC_NONE;           //
     uint8_t         m_expectedCodec = CODEC_NONE;   // set in connecttohost (e.g. http://url.mp3 -> CODEC_MP3)
@@ -247,12 +253,13 @@ private:
     const char volumetable[22]={   0,50,60,65,70,75,80,82,84,86,
                                   88,90,91,92,93,94,95,96,97,98,99,100}; //22 elements
     uint8_t  vuLeft, vuRight;
+    bool     m_dreqFault = false;
 protected:
     inline void DCS_HIGH() {(dcs_pin&0x20) ? GPIO.out1_w1ts.data = 1 << (dcs_pin - 32) : GPIO.out_w1ts = 1 << dcs_pin;}
     inline void DCS_LOW()  {(dcs_pin&0x20) ? GPIO.out1_w1tc.data = 1 << (dcs_pin - 32) : GPIO.out_w1tc = 1 << dcs_pin;}
     inline void CS_HIGH()  {( cs_pin&0x20) ? GPIO.out1_w1ts.data = 1 << ( cs_pin - 32) : GPIO.out_w1ts = 1 <<  cs_pin;}
     inline void CS_LOW()   {( cs_pin&0x20) ? GPIO.out1_w1tc.data = 1 << ( cs_pin - 32) : GPIO.out_w1tc = 1 <<  cs_pin;}
-    inline void await_data_request() {while(!digitalRead(dreq_pin)) NOP();}    // Very short delay
+    bool     await_data_request(uint32_t timeout_ms = VS1053_DREQ_TIMEOUT_MS);
     inline bool data_request()     {return(digitalRead(dreq_pin) == HIGH);}
 
     void     initInBuff();
@@ -261,11 +268,11 @@ protected:
     void     data_mode_on();
     void     data_mode_off();
     uint16_t read_register ( uint8_t _reg ) ;
-    void     write_register ( uint8_t _reg, uint16_t _value );
+    bool     write_register ( uint8_t _reg, uint16_t _value );
     void     sdi_send_buffer ( uint8_t* data, size_t len ) ;
     size_t   sendBytes(uint8_t* data, size_t len);
     void     sdi_send_fillers ( size_t length ) ;
-    void     wram_write ( uint16_t address, uint16_t data ) ;
+    bool     wram_write ( uint16_t address, uint16_t data ) ;
     uint16_t wram_read ( uint16_t address ) ;
     void     showstreamtitle(const char* ml);
     void     startSong() ;                               // Prepare to start playing. Call this each
@@ -321,6 +328,7 @@ public:
     bool     isRunning() {return m_f_running;}
     uint32_t getFileSize();
     uint32_t getFilePos();
+    uint32_t getPlaybackFilePos();
     uint32_t getAudioDataStartPos();
     bool     setFilePos(uint32_t pos);
     uint32_t getAudioFileDuration();

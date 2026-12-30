@@ -129,57 +129,23 @@ Adafruit_ST7796S_kbv::Adafruit_ST7796S_kbv(tftBusWidth busWidth, int8_t d0, int8
 static const uint8_t PROGMEM initcmd[] = {
     //  (COMMAND_BYTE), n, data_bytes....
     0x01, 0x80,         // Soft reset, then delay 150 ms
-    0xF0, 1, 0xC3,              // ?? Unlock Manufacturer 
-    0xF0, 1, 0x96,
-#if 0
-#elif 0  //LCDWIKI
-				0x36, 1, 0x68,
-				0x3A, 1, 0x05,
-		0		0xB0, 1, 0x80, 
-				0xB6, 2, 0x00, 0x02,
-				0xB5, 4, 0x02, 0x03, 0x00, 0x04,
-				0xB1, 2, 0x80, 0x10, 
-				0xB4, 1, 0x00,
-				0xB7, 1, 0xC6,
-				0xC5, 1, 0x24,
-				0xE4, 1, 0x31,
-				0xE8, 8, 0x40, 0x8A, 0x00, 0x00, 0x29, 0x19, 0xA5, 0x33,
-				0xC2, 1, 0xA7,
-				0xE0, 14, 0xF0, 0x09, 0x13, 0x12, 0x12, 0x2B, 0x3C, 0x44, 0x4B, 0x1B, 0x18, 0x17, 0x1D, 0x21,
-				0xE1, 14, 0xF0, 0x09, 0x13, 0x0C, 0x0D, 0x27, 0x3B, 0x44, 0x4D, 0x0B, 0x17 ,0x17, 0x1D, 0x21,				
-				0x36, 1, 0x48,
-
-#elif 0  //TFT_eSPI
-    0x36, 1, 0x48,
-    0x3A, 1, 0x05,              //Interlace Pixel Format [XX]
-    0xB4, 1, 0x01,              //Inversion Control [01]
-    0xB6, 3, 0x80, 0x02, 0x3B,  // Display Function Control [80 02 3B]
-    0xE8, 8, 0x40, 0x8A, 0x00, 0x00, 0x29, 0x19, 0xA5, 0x33,   //Adjustment Control 3 [40 8A 00 00 25 0A 38 33]
-    0xC1, 1, 0x06,              //Power Control 2 [13]
-    0xC2, 1, 0xA7,              //Power Control 3 [A?]
-    0xC5, 1, 0x18,              //VCOM=0.9 [1C]
-    //0x11, 0x80,                 //delay 150 ms
-    (0xE0), 14, 0xF0, 0x09, 0x0B, 0x06, 0x04, 0x15, 0x2F, 0x54, 0x42, 0x3C, 0x17, 0x14, 0x18, 0x1B,     //PVGAMCTRL: Positive Voltage Gamma control
-    (0xE1), 14, 0xE0, 0x09, 0x0B, 0x06, 0x04, 0x03, 0x2B, 0x43, 0x42, 0x3B, 0x16, 0x14, 0x17, 0x1B,     //NVGAMCTRL: Negative Voltage Gamma control
-#else
-//    0xC0, 2, 0x10, 0x10,        //Power Control 1 [80 25]
-//    0xC1, 1, 0x41,              //Power Control 2 [13]
-    0xC5, 1, 0x1C,              //VCOM  Control 1 [1C]
-    0x36, 1, 0x48,              //Memory Access [00]
-    0x3A, 1, 0x55,              //565
-    0xB0, 1, 0x80,              //Interface     [00]
-    //0xB1, 2, 0xB0, 0x11,        //Frame Rate Control [A0 10]
-    0xB4, 1, 0x01,              //Inversion Control [01]
-    0xB6, 3, 0x80, 0x02, 0x3B,  // Display Function Control [80 02 3B] .kbv SS=1, NL=480
-    0xB7, 1, 0xC6,              //Entry Mode      [06]
-//    0x3A, 1, 0x66,              //Interlace Pixel Format [XX]
-//    0xF7, 4, 0xA9, 0x51, 0x2C, 0x82,    //Adjustment Control 3 [A9 51 2C 82]
-#endif
-    0xF0, 1, 0x69,              //?? lock manufacturer commands
-    0xF0, 1, 0x3C,              //
-    0x11, 0x80, // Exit Sleep, then delay 150 ms
-    0x29, 0x80, // Main screen turn on, delay 150 ms
-  0x00                                   // End of list
+    0x11, 0x80,         // Exit Sleep, then delay 150 ms
+    0xF0, 1, 0xC3,              // Unlock Manufacturer part I
+    0xF0, 1, 0x96,              // Unlock Manufacturer part II
+    0x36, 1, 0x48,              // Memory Access: MX + BGR
+    0x3A, 1, 0x55,              // RGB565, 16-bit
+    0xB4, 1, 0x01,              // Inversion Control: 1-dot inversion
+    0xB6, 3, 0x80, 0x02, 0x3B,  // Display Function Control: 480 lines
+    0xE8, 8, 0x40, 0x8A, 0x00, 0x00, 0x29, 0x19, 0xA5, 0x33, // Display Output Ctrl Adjust
+    0xC1, 1, 0x06,              // Power Control 2
+    0xC2, 1, 0xA7,              // Power Control 3
+    0xC5, 0x81, 0x18,           // VCOM Control, then delay 150 ms
+    0xE0, 14, 0xF0, 0x09, 0x0B, 0x06, 0x04, 0x15, 0x2F, 0x54, 0x42, 0x3C, 0x17, 0x14, 0x18, 0x1B, // Gamma+
+    0xE1, 0x8E, 0xE0, 0x09, 0x0B, 0x06, 0x04, 0x03, 0x2B, 0x43, 0x42, 0x3B, 0x16, 0x14, 0x17, 0x1B, // Gamma-, then delay 150 ms
+    0xF0, 1, 0x3C,              // Disable Manufacturer part I
+    0xF0, 0x81, 0x69,           // Disable Manufacturer part II, then delay 150 ms
+    0x29, 0x80,                 // Display ON, then delay 150 ms
+    0x00                        // End of list
 };
 // clang-format on
 
@@ -195,11 +161,6 @@ void Adafruit_ST7796S_kbv::begin(uint32_t freq) {
   if (!freq)
     freq = SPI_DEFAULT_FREQ;
   initSPI(freq);
-
-  if (_rst < 0) {                 // If no hardware reset pin...
-    sendCommand(ST7796S_SWRESET); // Engage software reset
-    delay(150);
-  }
 
   uint8_t cmd, x, numArgs;
   const uint8_t *addr = initcmd;
@@ -311,12 +272,28 @@ void Adafruit_ST7796S_kbv::setScrollMargins(uint16_t top, uint16_t bottom) {
 void Adafruit_ST7796S_kbv::setAddrWindow(uint16_t x1, uint16_t y1, uint16_t w,
                                      uint16_t h) {
   uint16_t x2 = (x1 + w - 1), y2 = (y1 + h - 1);
+  uint8_t xdata[4] = { (uint8_t)(x1 >> 8), (uint8_t)x1, (uint8_t)(x2 >> 8), (uint8_t)x2 };
+  uint8_t ydata[4] = { (uint8_t)(y1 >> 8), (uint8_t)y1, (uint8_t)(y2 >> 8), (uint8_t)y2 };
   writeCommand(ST7796S_CASET); // Column address set
-  SPI_WRITE16(x1);
-  SPI_WRITE16(x2);
+#if defined(ESP32)
+  if (connection == 0) { // TFT_HARD_SPI
+    hwspi._spi->writeBytes(xdata, 4);
+  } else
+#endif
+  {
+    SPI_WRITE16(x1);
+    SPI_WRITE16(x2);
+  }
   writeCommand(ST7796S_PASET); // Row address set
-  SPI_WRITE16(y1);
-  SPI_WRITE16(y2);
+#if defined(ESP32)
+  if (connection == 0) { // TFT_HARD_SPI
+    hwspi._spi->writeBytes(ydata, 4);
+  } else
+#endif
+  {
+    SPI_WRITE16(y1);
+    SPI_WRITE16(y2);
+  }
   writeCommand(ST7796S_RAMWR); // Write to RAM
 }
 

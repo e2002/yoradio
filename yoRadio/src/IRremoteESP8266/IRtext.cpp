@@ -1,3 +1,5 @@
+#include "../core/irmode.h"
+#if !defined(IRREMOTE_MIN)
 // Copyright 2019-2021 - David Conran (@crankyoldgit)
 
 /// @file IRtext.cpp
@@ -559,3 +561,5 @@ IRTEXT_CONST_BLOB_DECL(kAllProtocolNamesStr) {
     "\x0"  ///< This string requires double null termination.
 };
 IRTEXT_CONST_BLOB_PTR(kAllProtocolNamesStr);
+
+#endif // !IRREMOTE_MIN

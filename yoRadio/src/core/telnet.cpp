@@ -147,33 +147,34 @@ void Telnet::print(uint8_t id, const char *buf) {
 }
 
 void Telnet::printf(const char *format, ...) {
+  char buf[220];
   va_list args;
   va_start (args, format );
-  vsnprintf(cmBuf, sizeof(cmBuf), format, args);
+  vsnprintf(buf, sizeof(buf), format, args);
   va_end (args);
   for (int id = 0; id < MAX_TLN_CLIENTS; id++) {
     if (clients[id] && clients[id].connected()) {
-      clients[id].print(cmBuf);
+      clients[id].print(buf);
     }
   }
-  if (strcmp(cmBuf, "> ") == 0) return;
-  //if(strstr(buf,"\n> ")==NULL) Serial.print(buf);
-  char *nl = strstr(cmBuf, "\n> ");
-  if (nl != NULL) { cmBuf[nl-cmBuf+1] = '\0'; }
-  Serial.print(cmBuf);
+  if (strcmp(buf, "> ") == 0) return;
+  char *nl = strstr(buf, "\n> ");
+  if (nl != NULL) { buf[nl-buf+1] = '\0'; }
+  Serial.print(buf);
 }
 
 void Telnet::printf(uint8_t id, const char *format, ...) {
+  char buf[220];
   va_list argptr;
   va_start(argptr, format);
-  vsnprintf(cmBuf, sizeof(cmBuf), format, argptr);
+  vsnprintf(buf, sizeof(buf), format, argptr);
   va_end(argptr);
-  if(id>MAX_TLN_CLIENTS){
-    Serial.print(cmBuf);
+  if(id >= MAX_TLN_CLIENTS){
+    Serial.print(buf);
     return;
   }
   if (clients[id] && clients[id].connected()) {
-    clients[id].print(cmBuf);
+    clients[id].print(buf);
   }
 }
 
@@ -285,7 +286,9 @@ void Telnet::on_input(const char* str, uint8_t clientId) {
       int sOvol;
       uint8_t c = 1;
       while (file.available()) {
-        if (config.parseCSV(file.readStringUntil('\n').c_str(), config.tmpBuf, config.tmpBuf2, sOvol)) {
+        String line = file.readStringUntil('\n');
+        line.trim();
+        if (config.parseCSV(line.c_str(), config.tmpBuf, sizeof(config.tmpBuf), config.tmpBuf2, sizeof(config.tmpBuf2), sOvol)) {
           printf(clientId, "#CLI.LISTNUM#: %*d: %s, %s\n", 3, c, config.tmpBuf, config.tmpBuf2);
           c++;
         }
@@ -435,7 +438,9 @@ void Telnet::on_input(const char* str, uint8_t clientId) {
     if (file && !file.isDirectory()) {
       uint8_t c = 1;
       while (file.available()) {
-        if (config.parseSsid(file.readStringUntil('\n').c_str(), config.tmpBuf, config.tmpBuf2)) {
+        String line = file.readStringUntil('\n');
+        line.trim();
+        if (config.parseSsid(line.c_str(), config.tmpBuf, sizeof(config.tmpBuf), config.tmpBuf2, sizeof(config.tmpBuf2))) {
           printf(clientId, "%d: %s, %s\n", c, config.tmpBuf, config.tmpBuf2);
           c++;
         }
@@ -450,7 +455,9 @@ void Telnet::on_input(const char* str, uint8_t clientId) {
     if (file && !file.isDirectory()) {
       uint8_t c = 1;
       while (file.available()) {
-        if (config.parseSsid(file.readStringUntil('\n').c_str(), config.tmpBuf, config.tmpBuf2)) {
+        String line = file.readStringUntil('\n');
+        line.trim();
+        if (config.parseSsid(line.c_str(), config.tmpBuf, sizeof(config.tmpBuf), config.tmpBuf2, sizeof(config.tmpBuf2))) {
           if(c==config.store.lastSSID) printf(clientId, "%d: %s, %s\n", c, config.tmpBuf, config.tmpBuf2);
           c++;
         }
