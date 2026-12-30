@@ -82,6 +82,11 @@
   #define PSFBUFFER
   #include "displayST7796.h"
 
+#elif DSP_MODEL==DSP_NV3041A        // 480x272 NV3041A/ST3401A QSPI (JC4827W543C)
+  #define TIME_SIZE           52
+  #define PSFBUFFER
+  #include "displayNV3041A.h"
+
 #elif DSP_MODEL==DSP_GC9A01A         // https://k210.org/images/content/uploads/yoradio/GC9A01A.jpg
   #define TIME_SIZE           52
   #define PSFBUFFER

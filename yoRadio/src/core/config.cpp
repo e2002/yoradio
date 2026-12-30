@@ -8,6 +8,7 @@
 #include "timekeeper.h"
 #include "telnet.h"
 #include "rtcsupport.h"
+#include "storage.h"
 #include "../displays/tools/l10n.h"
 #ifdef USE_SD
 #include "sdmanager.h"
@@ -23,12 +24,18 @@
 
 Config config;
 
+static_assert(EEPROM_START + sizeof(config_t) <= EEPROM_SIZE, "config_t does not fit into EEPROM");
+
 void u8fix(char *src){
-  char last = src[strlen(src)-1]; 
-  if ((uint8_t)last >= 0xC2) src[strlen(src)-1]='\0';
+  if(src == NULL) return;
+  size_t len = strlen(src);
+  if(len == 0) return;
+  char last = src[len - 1];
+  if ((uint8_t)last >= 0xC2) src[len - 1] = '\0';
 }
 
 bool Config::_isFSempty() {
+  StorageGuard _fs;
   const char* reqiredFiles[] = {"dragpl.js.gz","ir.css.gz","irrecord.html.gz","ir.js.gz","logo.svg.gz","options.html.gz","player.html.gz","script.js.gz",
                                 "style.css.gz","updform.html.gz","theme.css"};
   const uint8_t reqiredFilesSize = 11;
@@ -50,6 +57,7 @@ bool Config::_isFSempty() {
 }
 
 void Config::init() {
+  storageInit();
   EEPROM.begin(EEPROM_SIZE);
   sdResumePos = 0;
   screensaverTicks = 0;
@@ -90,9 +98,12 @@ void Config::init() {
   store.play_mode = store.play_mode & 0b11;
   if(store.play_mode>1) store.play_mode=PM_WEB;
   _initHW();
-  if (!SPIFFS.begin(true)) {
-    Serial.println("##[ERROR]#\tSPIFFS Mount Failed");
-    return;
+  {
+    StorageGuard _fs;
+    if (!SPIFFS.begin(true)) {
+      Serial.println("##[ERROR]#\tSPIFFS Mount Failed");
+      return;
+    }
   }
   BOOTLOG("SPIFFS mounted");
   emptyFS = _isFSempty();
@@ -104,7 +115,9 @@ void Config::init() {
   _SDplaylistFS = &SPIFFS;
   #endif
   _bootDone=false;
-  setTimeConf();
+  // SNTP is started after Wi-Fi connects (see MyNetwork::begin/loop and
+  // searchWiFiTask); starting it before the interface is up can lose the
+  // first request and delay the initial clock sync.
 }
 
 void Config::_setupVersion(){
@@ -132,6 +145,11 @@ void Config::_setupVersion(){
       saveValue(&store.timeSyncInterval, (uint16_t)60);    //min
       saveValue(&store.timeSyncIntervalRTC, (uint16_t)24); //hours
       saveValue(&store.weatherSyncInterval, (uint16_t)30); // min
+      saveValue(&store.screensaverClockSpeed, (uint8_t)SCREENSAVER_CLOCK_SPEED);
+      break;
+    case 5:
+      saveValue(&store.screensaverClockSpeed, (uint8_t)SCREENSAVER_CLOCK_SPEED);
+      break;
     default:
       break;
   }
@@ -141,17 +159,29 @@ void Config::_setupVersion(){
 
 void Config::changeMode(int newmode){
 #ifdef USE_SD
-  bool pir = player.isRunning();
   if(SDC_CS==255) return;
-  if(getMode()==PM_SDCARD) {
-    sdResumePos = player.getFilePos();
-  }
   if(network.status==SOFT_AP || display.mode()==LOST){
-    saveValue(&store.play_mode, static_cast<uint8_t>(PM_SDCARD));
+    saveValue(&store.play_mode, static_cast<uint8_t>(PM_SDCARD), true, true);
     delay(50);
     ESP.restart();
+    return;
   }
-  if(!sdman.ready && newmode!=PM_WEB) {
+  if(player.isRunning() || player.status()==PLAYING){
+    player.sendCommand({PR_CHANGEMODE, newmode});
+    return;
+  }
+  uint8_t target = getMode();
+  if(newmode<0 || newmode>MAX_PLAY_MODE){
+    target++;
+    if(target > MAX_PLAY_MODE) target = PM_WEB;
+  }else{
+    target = static_cast<uint8_t>(newmode);
+  }
+  if(target == getMode()){
+    netserver.requestOnChange(GETPLAYERMODE, 0);
+    return;
+  }
+  if(target==PM_SDCARD && !sdman.ready) {
     if(!sdman.start()){
       Serial.println("##[ERROR]#\tSD Not Found");
       netserver.requestOnChange(GETPLAYERMODE, 0);
@@ -159,35 +189,26 @@ void Config::changeMode(int newmode){
       return;
     }
   }
-  if(newmode<0||newmode>MAX_PLAY_MODE){
-    store.play_mode++;
-    if(getMode() > MAX_PLAY_MODE) store.play_mode=0;
-  }else{
-    store.play_mode=(playMode_e)newmode;
-  }
-  saveValue(&store.play_mode, store.play_mode, true, true);
-  _SDplaylistFS = getMode()==PM_SDCARD?&sdman:(true?&SPIFFS:_SDplaylistFS);
-  if(getMode()==PM_SDCARD){
-    if(pir) player.sendCommand({PR_STOP, 0});
+  if(target==PM_SDCARD){
     display.putRequest(NEWMODE, SDCHANGE);
-    #ifdef NETSERVER_LOOP1
-    while(display.mode()!=SDCHANGE)
-      delay(10);
-    #endif
-    delay(50);
-  }
-  if(getMode()==PM_WEB) {
-    if(network.status==SDREADY) ESP.restart();
+  }else{
+    if(network.status==SDREADY) {
+      store.play_mode = PM_WEB;
+      saveValue(&store.play_mode, store.play_mode, true, true);
+      delay(50);
+      ESP.restart();
+      return;
+    }
     sdman.stop();
   }
+  store.play_mode = static_cast<playMode_e>(target);
+  saveValue(&store.play_mode, store.play_mode, true, true);
+  if(getMode()==PM_SDCARD) _SDplaylistFS = &sdman; else _SDplaylistFS = &SPIFFS;
   if(!_bootDone) return;
   initPlaylistMode();
-  if (pir) player.sendCommand({PR_PLAY, getMode()==PM_WEB?store.lastStation:store.lastSdStation});
   netserver.resetQueue();
-  //netserver.requestOnChange(GETPLAYERMODE, 0);
+  netserver.requestOnChange(GETPLAYERMODE, 0);
   netserver.requestOnChange(GETINDEX, 0);
-  //netserver.requestOnChange(GETMODE, 0);
- // netserver.requestOnChange(CHANGEMODE, 0);
   display.resetQueue();
   display.putRequest(NEWMODE, PLAYER);
   display.putRequest(NEWSTATION);
@@ -196,23 +217,23 @@ void Config::changeMode(int newmode){
 
 void Config::initSDPlaylist() {
 #ifdef USE_SD
-  //store.countStation = 0;
-  bool doIndex = !sdman.exists(INDEX_SD_PATH);
+  StorageGuard _fs;
+  bool doIndex = !sdman.exists(INDEX_SD_PATH) || !sdman.exists(PLAYLIST_SD_PATH);
   if(doIndex) sdman.indexSDPlaylist();
-  if (SDPLFS()->exists(INDEX_SD_PATH)) {
-    File index = SDPLFS()->open(INDEX_SD_PATH, "r");
-    //store.countStation = index.size() / 4;
-    if(doIndex){
+  if (sdman.exists(INDEX_SD_PATH) && sdman.exists(PLAYLIST_SD_PATH)) {
+    File index = sdman.open(INDEX_SD_PATH, "r");
+    bool hasIndex = index && index.size() >= 4;
+    index.close();
+    if(doIndex && hasIndex){
       lastStation(_randomStation());
       sdResumePos = 0;
     }
-    index.close();
-    //saveValue(&store.countStation, store.countStation, true, true);
   }
 #endif //#ifdef USE_SD
 }
 
 bool Config::spiffsCleanup(){
+  StorageGuard _fs;
   bool ret = (SPIFFS.exists(PLAYLIST_SD_PATH)) || (SPIFFS.exists(INDEX_SD_PATH)) || (SPIFFS.exists(INDEX_PATH));
   if(SPIFFS.exists(PLAYLIST_SD_PATH)) SPIFFS.remove(PLAYLIST_SD_PATH);
   if(SPIFFS.exists(INDEX_SD_PATH)) SPIFFS.remove(INDEX_SD_PATH);
@@ -224,8 +245,9 @@ void Config::waitConnection(){
 #if I2S_DOUT==255
   return;
 #endif
-  while(!player.connproc) vTaskDelay(50);
-  vTaskDelay(500);
+  uint32_t started = millis();
+  while(!player.connproc && (millis() - started) < 10000) vTaskDelay(50);
+  vTaskDelay(100);
 }
 
 char * Config::ipToStr(IPAddress ip){
@@ -240,7 +262,6 @@ bool Config::prepareForPlaying(uint16_t stationId){
   if(getMode()!=PM_SDCARD) {
     display.putRequest(PSTOP);
   }
-  
   if(!loadStation(stationId)) return false;
   setTitle(getMode()==PM_WEB?LANG::const_PlConnect:"[next track]");
   station.bitrate=0;
@@ -250,8 +271,6 @@ bool Config::prepareForPlaying(uint16_t stationId){
   display.putRequest(NEWMODE, PLAYER);
   netserver.requestOnChange(STATION, 0);
   netserver.requestOnChange(MODE, 0);
-  netserver.loop();
-  netserver.loop();
   if(store.smartstart!=2)
     setSmartStart(0);
   return true;
@@ -268,42 +287,45 @@ void Config::configPostPlaying(uint16_t stationId){
 }
 void Config::initPlaylistMode(){
   uint16_t _lastStation = 0;
-  uint16_t cs = playlistLength();
   #ifdef USE_SD
     if(getMode()==PM_SDCARD){
-      if(!sdman.start()){
+      if(!sdman.ready && !sdman.start()){
         store.play_mode=PM_WEB;
+        _SDplaylistFS = &SPIFFS;
+        sdman.stop();
         Serial.println("SD Mount Failed");
-        changeMode(PM_WEB);
+        saveValue(&store.play_mode, store.play_mode, true, true);
         _lastStation = store.lastStation;
       }else{
+        _SDplaylistFS = &sdman;
         if(_bootDone) Serial.println("SD Mounted"); else BOOTLOG("SD Mounted");
-          if(_bootDone) Serial.println("Waiting for SD card indexing..."); else BOOTLOG("Waiting for SD card indexing...");
-          initSDPlaylist();
-          if(_bootDone) Serial.println("done"); else BOOTLOG("done");
-          _lastStation = store.lastSdStation;
-          
-          if(_lastStation>cs && cs>0){
-            _lastStation=1;
-          }
-          if(_lastStation==0) {
-            _lastStation = _randomStation();
-          }
+        if(_bootDone) Serial.println("Waiting for SD card indexing..."); else BOOTLOG("Waiting for SD card indexing...");
+        initSDPlaylist();
+        if(_bootDone) Serial.println("done"); else BOOTLOG("done");
+        _lastStation = store.lastSdStation;
       }
     }else{
+      _SDplaylistFS = &SPIFFS;
       Serial.println("done");
       _lastStation = store.lastStation;
     }
   #else //ifdef USE_SD
     store.play_mode=PM_WEB;
+    _SDplaylistFS = &SPIFFS;
     _lastStation = store.lastStation;
   #endif
   if(getMode()==PM_WEB && !emptyFS) initPlaylist();
-  log_i("%d" ,_lastStation);
-  if (_lastStation == 0 && cs > 0) {
-    _lastStation = getMode()==PM_WEB?1:_randomStation();
+  uint16_t cs = playlistLength();
+  if(cs == 0){
+    _lastStation = 0;
+  }else{
+    if(_lastStation == 0 || _lastStation > cs){
+      _lastStation = getMode()==PM_WEB ? 1 : _randomStation();
+    }
+    if(_lastStation == 0 || _lastStation > cs) _lastStation = 1;
   }
-  lastStation(_lastStation);
+  log_i("%d" ,_lastStation);
+  if(_lastStation > 0) lastStation(_lastStation);
   saveValue(&store.play_mode, store.play_mode, true, true);
   _bootDone = true;
   loadStation(_lastStation);
@@ -320,6 +342,9 @@ void Config::_initHW(){
   #endif
   #if BRIGHTNESS_PIN!=255
     pinMode(BRIGHTNESS_PIN, OUTPUT);
+    #ifdef ESP_ARDUINO_3
+      ledcAttach(BRIGHTNESS_PIN, BACKLIGHT_PWM_FREQ, 8);
+    #endif
     setBrightness(false);
   #endif
 }
@@ -425,6 +450,10 @@ void Config::setScreensaverPlayingBlank(bool val){
   display.putRequest(NEWMODE, PLAYER);
 #endif
 }
+void Config::setScreensaverClockSpeed(uint8_t val){
+  val=constrain(val,(uint8_t)1,(uint8_t)10);
+  saveValue(&store.screensaverClockSpeed, val);
+}
 void Config::setSntpOne(const char *val){
   bool tzdone = false;
   if (strlen(val) > 0 && strlen(store.sntp2) > 0) {
@@ -451,12 +480,16 @@ void Config::setWeatherKey(const char *val){
 }
 void Config::setSDpos(uint32_t val){
   if (getMode()==PM_SDCARD){
+    if(player.sd_max > player.sd_min){
+      if(val < player.sd_min) val = player.sd_min;
+      if(val > player.sd_max) val = player.sd_max;
+    }
     sdResumePos = 0;
     if(!player.isRunning()){
-      player.setResumeFilePos(val-player.sd_min);
-      player.sendCommand({PR_PLAY, config.store.lastSdStation});
+      player.setResumeFilePos(val);
+      player.sendCommand({PR_PLAY, config.lastStation()});
     }else{
-      player.setFilePos(val-player.sd_min);
+      player.setFilePos(val);
     }
   }
 }
@@ -501,6 +534,7 @@ void Config::resetSystem(const char *val, uint8_t clientId){
     saveValue(&store.screensaverPlayingEnabled, false);
     saveValue(&store.screensaverPlayingTimeout, (uint16_t)5);
     saveValue(&store.screensaverPlayingBlank, false);
+    saveValue(&store.screensaverClockSpeed, (uint8_t)SCREENSAVER_CLOCK_SPEED);
     display.putRequest(NEWMODE, CLEAR); display.putRequest(NEWMODE, PLAYER);
     netserver.requestOnChange(GETSCREEN, clientId);
     return;
@@ -611,6 +645,7 @@ void Config::setDefaults() {
   store.timeSyncInterval = 60;    //min
   store.timeSyncIntervalRTC = 24; //hour
   store.weatherSyncInterval = 30; //min
+  store.screensaverClockSpeed = SCREENSAVER_CLOCK_SPEED;
   eepromWrite(EEPROM_START, store);
 }
 
@@ -688,26 +723,44 @@ void Config::setTitle(const char* title) {
   strlcpy(config.station.title, title, BUFLEN);
   u8fix(config.station.title);
   netserver.requestOnChange(TITLE, 0);
-  netserver.loop();
   display.putRequest(NEWTITLE);
 }
 
 void Config::setStation(const char* station) {
   memset(config.station.name, 0, BUFLEN);
   strlcpy(config.station.name, station, BUFLEN);
-  u8fix(config.station.title);
+  u8fix(config.station.name);
+}
+
+static int _readConfigLine(File &file, char *line, size_t size) {
+  if (size < 2) return 0;
+  int bytesRead = file.readBytesUntil('\n', line, size - 1);
+  if (bytesRead > 0) {
+    line[bytesRead] = 0;
+    if (line[bytesRead - 1] == '\r') line[bytesRead - 1] = 0;
+  } else {
+    line[0] = 0;
+  }
+  return bytesRead;
 }
 
 void Config::indexPlaylist() {
+  StorageGuard _fs;
   File playlist = SPIFFS.open(PLAYLIST_PATH, "r");
   if (!playlist) {
     return;
   }
   int sOvol;
   File index = SPIFFS.open(INDEX_PATH, "w");
+  if (!index) {
+    playlist.close();
+    return;
+  }
+  char line[(BUFLEN * 2) + 16];
   while (playlist.available()) {
     uint32_t pos = playlist.position();
-    if (parseCSV(playlist.readStringUntil('\n').c_str(), tmpBuf, tmpBuf2, sOvol)) {
+    if (_readConfigLine(playlist, line, sizeof(line)) <= 0) continue;
+    if (parseCSV(line, tmpBuf, sizeof(tmpBuf), tmpBuf2, sizeof(tmpBuf2), sOvol)) {
       index.write((uint8_t *) &pos, 4);
     }
   }
@@ -716,6 +769,7 @@ void Config::indexPlaylist() {
 }
 
 void Config::initPlaylist() {
+  StorageGuard _fs;
   //store.countStation = 0;
   if (!SPIFFS.exists(INDEX_PATH)) indexPlaylist();
 
@@ -727,56 +781,89 @@ void Config::initPlaylist() {
   }*/
 }
 uint16_t Config::playlistLength(){
+  StorageGuard _fs;
   uint16_t out = 0;
   if (SDPLFS()->exists(REAL_INDEX)) {
     File index = SDPLFS()->open(REAL_INDEX, "r");
-    out = index.size() / 4;
-    index.close();
+    if (index) {
+      size_t count = index.size() / 4;
+      if (count > 0xFFFF) count = 0xFFFF;
+      out = (uint16_t)count;
+      index.close();
+    }
   }
   return out;
 }
 bool Config::loadStation(uint16_t ls) {
+  StorageGuard _fs;
   int sOvol;
   uint16_t cs = playlistLength();
-  if (cs == 0) {
-    memset(station.url, 0, BUFLEN);
-    memset(station.name, 0, BUFLEN);
-    strncpy(station.name, "ёRadio", BUFLEN);
-    station.ovol = 0;
+  if (cs == 0 || ls == 0) {
+    if(cs == 0){
+      memset(station.url, 0, BUFLEN);
+      memset(station.name, 0, BUFLEN);
+      strlcpy(station.name, "ёRadio", BUFLEN);
+      station.ovol = 0;
+    }
     return false;
   }
-  if (ls > playlistLength()) {
-    ls = 1;
-  }
+  if (ls > cs) ls = 1;
   File playlist = SDPLFS()->open(REAL_PLAYL, "r");
   File index = SDPLFS()->open(REAL_INDEX, "r");
-  index.seek((ls - 1) * 4, SeekSet);
-  uint32_t pos;
-  index.readBytes((char *) &pos, 4);
-  index.close();
-  playlist.seek(pos, SeekSet);
-  if (parseCSV(playlist.readStringUntil('\n').c_str(), tmpBuf, tmpBuf2, sOvol)) {
-    memset(station.url, 0, BUFLEN);
-    memset(station.name, 0, BUFLEN);
-    strncpy(station.name, tmpBuf, BUFLEN);
-    strncpy(station.url, tmpBuf2, BUFLEN);
-    station.ovol = sOvol;
-    setLastStation(ls);
+  if (!playlist || !index) {
+    index.close();
+    playlist.close();
+    return false;
   }
+  bool ok = false;
+  if (index.seek((ls - 1) * 4, SeekSet)) {
+    uint32_t pos = 0;
+    if (index.readBytes((char *) &pos, 4) == 4 && pos < playlist.size()) {
+      playlist.seek(pos, SeekSet);
+      char line[BUFLEN * 2];
+      if (_readConfigLine(playlist, line, sizeof(line)) > 0 &&
+          parseCSV(line, tmpBuf, sizeof(tmpBuf), tmpBuf2, sizeof(tmpBuf2), sOvol)) {
+        memset(station.url, 0, BUFLEN);
+        memset(station.name, 0, BUFLEN);
+        strlcpy(station.name, tmpBuf, BUFLEN);
+        strlcpy(station.url, tmpBuf2, BUFLEN);
+        station.ovol = sOvol;
+        setLastStation(ls);
+        ok = true;
+      }
+    }
+  }
+  index.close();
   playlist.close();
-  return true;
+  return ok;
 }
 
 char * Config::stationByNum(uint16_t num){
+  StorageGuard _fs;
+  _stationBuf[0] = 0;
+  if (num == 0) return _stationBuf;
   File playlist = SDPLFS()->open(REAL_PLAYL, "r");
   File index = SDPLFS()->open(REAL_INDEX, "r");
-  index.seek((num - 1) * 4, SeekSet);
-  uint32_t pos;
-  memset(_stationBuf, 0, sizeof(_stationBuf));
-  index.readBytes((char *) &pos, 4);
+  if (!playlist || !index) {
+    index.close();
+    playlist.close();
+    return _stationBuf;
+  }
+  uint32_t pos = 0;
+  bool ok = index.seek((num - 1) * 4, SeekSet) &&
+            index.readBytes((char *) &pos, 4) == 4 &&
+            pos < playlist.size();
   index.close();
-  playlist.seek(pos, SeekSet);
-  strncpy(_stationBuf, playlist.readStringUntil('\t').c_str(), sizeof(_stationBuf));
+  if (ok) {
+    playlist.seek(pos, SeekSet);
+    size_t i = 0;
+    while (i < sizeof(_stationBuf) - 1) {
+      int c = playlist.read();
+      if (c < 0 || c == '\t' || c == '\n' || c == '\r') break;
+      _stationBuf[i++] = (char)c;
+    }
+    _stationBuf[i] = 0;
+  }
   playlist.close();
   return _stationBuf;
 }
@@ -794,101 +881,130 @@ void Config::escapeQuotes(const char* input, char* output, size_t maxLen) {
   output[j] = '\0';
 }
 
-bool Config::parseCSV(const char* line, char* name, char* url, int &ovol) {
-  char *tmpe;
-  const char* cursor = line;
-  char buf[5];
-  tmpe = strstr(cursor, "\t");
-  if (tmpe == NULL) return false;
-  strlcpy(name, cursor, tmpe - cursor + 1);
-  if (strlen(name) == 0) return false;
-  cursor = tmpe + 1;
-  tmpe = strstr(cursor, "\t");
-  if (tmpe == NULL) return false;
-  strlcpy(url, cursor, tmpe - cursor + 1);
-  if (strlen(url) == 0) return false;
-  cursor = tmpe + 1;
-  if (strlen(cursor) == 0) return false;
-  strlcpy(buf, cursor, 4);
-  ovol = atoi(buf);
+bool Config::parseCSV(const char* line, char* name, size_t nameSize, char* url, size_t urlSize, int &ovol) {
+  if (line == NULL || name == NULL || url == NULL || nameSize == 0 || urlSize == 0) return false;
+  const char* t1 = strchr(line, '\t');
+  if (t1 == NULL) return false;
+  size_t nameLen = (size_t)(t1 - line);
+  if (nameLen == 0 || nameLen >= nameSize) return false;
+  const char* ustart = t1 + 1;
+  const char* t2 = strchr(ustart, '\t');
+  if (t2 == NULL) return false;
+  size_t urlLen = (size_t)(t2 - ustart);
+  if (urlLen == 0 || urlLen >= urlSize) return false;
+  const char* ostart = t2 + 1;
+  if (*ostart == '\0') return false;
+  char* endptr = NULL;
+  long v = strtol(ostart, &endptr, 10);
+  if (endptr == ostart) return false;
+  while (*endptr == ' ' || *endptr == '\t' || *endptr == '\r' || *endptr == '\n') endptr++;
+  if (*endptr != '\0') return false;
+  memcpy(name, line, nameLen);
+  name[nameLen] = '\0';
+  memcpy(url, ustart, urlLen);
+  url[urlLen] = '\0';
+  ovol = (int)v;
   return true;
 }
 
-bool Config::parseJSON(const char* line, char* name, char* url, int &ovol) {
+bool Config::parseJSON(const char* line, char* name, size_t nameSize, char* url, size_t urlSize, int &ovol) {
+  if (line == NULL || name == NULL || url == NULL || nameSize == 0 || urlSize == 0) return false;
   char* tmps, *tmpe;
   const char* cursor = line;
-  char port[8], host[246], file[254];
+  char port[16], host[246], file[254];
   tmps = strstr(cursor, "\":\"");
   if (tmps == NULL) return false;
   tmpe = strstr(tmps, "\",\"");
   if (tmpe == NULL) return false;
-  strlcpy(name, tmps + 3, tmpe - tmps - 3 + 1);
-  if (strlen(name) == 0) return false;
+  size_t nameLen = (size_t)(tmpe - (tmps + 3));
+  if (nameLen == 0 || nameLen >= nameSize) return false;
+  memcpy(name, tmps + 3, nameLen);
+  name[nameLen] = '\0';
   cursor = tmpe + 3;
   tmps = strstr(cursor, "\":\"");
   if (tmps == NULL) return false;
   tmpe = strstr(tmps, "\",\"");
   if (tmpe == NULL) return false;
-  strlcpy(host, tmps + 3, tmpe - tmps - 3 + 1);
-  if (strlen(host) == 0) return false;
+  size_t hostLen = (size_t)(tmpe - (tmps + 3));
+  if (hostLen == 0 || hostLen >= sizeof(host) - 8) return false;
+  memcpy(host, tmps + 3, hostLen);
+  host[hostLen] = '\0';
   if (strstr(host, "http://") == NULL && strstr(host, "https://") == NULL) {
-    sprintf(file, "http://%s", host);
-    strlcpy(host, file, strlen(file) + 1);
+    char tmpHost[sizeof(host)];
+    int n = snprintf(tmpHost, sizeof(tmpHost), "http://%s", host);
+    if (n < 0 || (size_t)n >= sizeof(tmpHost)) return false;
+    strlcpy(host, tmpHost, sizeof(host));
   }
   cursor = tmpe + 3;
   tmps = strstr(cursor, "\":\"");
   if (tmps == NULL) return false;
   tmpe = strstr(tmps, "\",\"");
   if (tmpe == NULL) return false;
-  strlcpy(file, tmps + 3, tmpe - tmps - 3 + 1);
+  size_t fileLen = (size_t)(tmpe - (tmps + 3));
+  if (fileLen >= sizeof(file)) return false;
+  memcpy(file, tmps + 3, fileLen);
+  file[fileLen] = '\0';
   cursor = tmpe + 3;
   tmps = strstr(cursor, "\":\"");
   if (tmps == NULL) return false;
   tmpe = strstr(tmps, "\",\"");
   if (tmpe == NULL) return false;
-  strlcpy(port, tmps + 3, tmpe - tmps - 3 + 1);
-  int p = atoi(port);
+  size_t portLen = (size_t)(tmpe - (tmps + 3));
+  if (portLen == 0 || portLen >= sizeof(port)) return false;
+  memcpy(port, tmps + 3, portLen);
+  port[portLen] = '\0';
+  long p = strtol(port, NULL, 10);
+  int n;
   if (p > 0) {
-    sprintf(url, "%s:%d%s", host, p, file);
+    n = snprintf(url, urlSize, "%s:%ld%s", host, p, file);
   } else {
-    sprintf(url, "%s%s", host, file);
+    n = snprintf(url, urlSize, "%s%s", host, file);
   }
+  if (n < 0 || (size_t)n >= urlSize) return false;
   cursor = tmpe + 3;
   tmps = strstr(cursor, "\":\"");
   if (tmps == NULL) return false;
   tmpe = strstr(tmps, "\"}");
   if (tmpe == NULL) return false;
-  strlcpy(port, tmps + 3, tmpe - tmps - 3 + 1);
+  size_t ovolLen = (size_t)(tmpe - (tmps + 3));
+  if (ovolLen == 0 || ovolLen >= sizeof(port)) return false;
+  memcpy(port, tmps + 3, ovolLen);
+  port[ovolLen] = '\0';
   ovol = atoi(port);
   return true;
 }
 
 bool Config::parseWsCommand(const char* line, char* cmd, char* val, uint8_t cSize) {
-  char *tmpe;
-  tmpe = strstr(line, "=");
+  if (line == NULL || cmd == NULL || val == NULL || cSize < 2) return false;
+  const char* tmpe = strchr(line, '=');
   if (tmpe == NULL) return false;
-  memset(cmd, 0, cSize);
-  strlcpy(cmd, line, tmpe - line + 1);
-  //if (strlen(tmpe + 1) == 0) return false;
-  memset(val, 0, cSize);
-  strlcpy(val, tmpe + 1, strlen(line) - strlen(cmd) + 1);
+  size_t cmdLen = (size_t)(tmpe - line);
+  size_t valLen = strlen(tmpe + 1);
+  if (cmdLen == 0 || cmdLen >= cSize || valLen >= cSize) return false;
+  memcpy(cmd, line, cmdLen);
+  cmd[cmdLen] = '\0';
+  memcpy(val, tmpe + 1, valLen);
+  val[valLen] = '\0';
   return true;
 }
 
-bool Config::parseSsid(const char* line, char* ssid, char* pass) {
-  char *tmpe;
-  tmpe = strstr(line, "\t");
+bool Config::parseSsid(const char* line, char* ssid, size_t ssidSize, char* pass, size_t passSize) {
+  if (line == NULL || ssid == NULL || pass == NULL || ssidSize == 0 || passSize == 0) return false;
+  const char* tmpe = strchr(line, '\t');
   if (tmpe == NULL) return false;
-  uint16_t pos = tmpe - line;
-  if (pos > 29 || strlen(line) > 71) return false;
-  memset(ssid, 0, 30);
-  strlcpy(ssid, line, pos + 1);
-  memset(pass, 0, 40);
-  strlcpy(pass, line + pos + 1, strlen(line) - pos);
+  size_t pos = (size_t)(tmpe - line);
+  if (pos == 0 || pos >= ssidSize) return false;
+  size_t passLen = strlen(tmpe + 1);
+  if (passLen >= passSize) return false;
+  memset(ssid, 0, ssidSize);
+  memcpy(ssid, line, pos);
+  memset(pass, 0, passSize);
+  memcpy(pass, tmpe + 1, passLen);
   return true;
 }
 
 bool Config::saveWifiFromNextion(const char* post){
+  StorageGuard _fs;
   File file = SPIFFS.open(SSIDS_PATH, "w");
   if (!file) {
     return false;
@@ -901,6 +1017,7 @@ bool Config::saveWifiFromNextion(const char* post){
 }
 
 bool Config::saveWifi() {
+  StorageGuard _fs;
   if (!SPIFFS.exists(TMP_PATH)) return false;
   SPIFFS.remove(SSIDS_PATH);
   SPIFFS.rename(TMP_PATH, SSIDS_PATH);
@@ -917,16 +1034,20 @@ void Config::setTimeConf(){
 }
 
 bool Config::initNetwork() {
+  StorageGuard _fs;
   File file = SPIFFS.open(SSIDS_PATH, "r");
   if (!file || file.isDirectory()) {
     return false;
   }
   char ssidval[30], passval[40];
+  char line[128];
   uint8_t c = 0;
-  while (file.available()) {
-    if (parseSsid(file.readStringUntil('\n').c_str(), ssidval, passval)) {
-      strlcpy(ssids[c].ssid, ssidval, 30);
-      strlcpy(ssids[c].password, passval, 40);
+  ssidsCount = 0;
+  while (file.available() && c < 5) {
+    if (_readConfigLine(file, line, sizeof(line)) <= 0) continue;
+    if (parseSsid(line, ssidval, sizeof(ssidval), passval, sizeof(passval))) {
+      strlcpy(ssids[c].ssid, ssidval, sizeof(ssids[c].ssid));
+      strlcpy(ssids[c].password, passval, sizeof(ssids[c].password));
       ssidsCount++;
       c++;
     }

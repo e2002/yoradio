@@ -19,9 +19,6 @@
 #ifndef TS_Y_MAX
   #define TS_Y_MAX              3800
 #endif
-#ifndef TS_STEPS
-  #define TS_STEPS              40
-#endif
 
 #if TS_MODEL==TS_MODEL_XPT2046
   #ifdef TS_SPIPINS
@@ -53,7 +50,11 @@ void TouchScreen::init(uint16_t w, uint16_t h){
 #endif
 #if TS_MODEL==TS_MODEL_GT911
   ts.begin();
-  ts.setRotation(config.store.fliptouch?0:2);
+  #ifdef TS_ROTATE_90
+    ts.setRotation(config.store.fliptouch?3:1);
+  #else
+    ts.setRotation(config.store.fliptouch?0:2);
+  #endif
 #endif
   _width  = w;
   _height = h;
@@ -62,26 +63,65 @@ void TouchScreen::init(uint16_t w, uint16_t h){
 #endif
 }
 
-tsDirection_e TouchScreen::_tsDirection(uint16_t x, uint16_t y) {
-  int16_t dX = x - _oldTouchX;
-  int16_t dY = y - _oldTouchY;
-  if (abs(dX) > 20 || abs(dY) > 20) {
-    if (abs(dX) > abs(dY)) {
-      if (dX > 0) {
-        return TSD_RIGHT;
-      } else {
-        return TSD_LEFT;
-      }
-    } else {
-      if (dY > 0) {
-        return TSD_DOWN;
-      } else {
-        return TSD_UP;
-      }
-    }
-  } else {
-    return TDS_REQUEST;
+enum touchZone_e : uint8_t {
+  TZ_NONE = 0,
+  TZ_PLAYLIST, TZ_PREV, TZ_PLAYSTOP, TZ_NEXT, TZ_VOLDOWN, TZ_VOLUP,
+  TZ_CANCEL, TZ_UP, TZ_SELECT, TZ_DOWN
+};
+
+static touchZone_e playerZone(uint16_t x, uint16_t y, uint16_t W, uint16_t H) {
+  // Boundaries follow touchzone.png (normalized for 320x240 and other screens).
+  uint16_t yTop = (uint16_t)((uint32_t)H * 36 / 100);
+  uint16_t yBottom = (uint16_t)((uint32_t)H * 74 / 100);
+  if(y < yTop) return TZ_PLAYLIST;
+  if(y < yBottom) {
+    uint16_t xPrev = (uint16_t)((uint32_t)W * 29 / 100);
+    uint16_t xNext = (uint16_t)((uint32_t)W * 75 / 100);
+    if(x < xPrev) return TZ_PREV;
+    if(x < xNext) return TZ_PLAYSTOP;
+    return TZ_NEXT;
   }
+  uint16_t xVol = (uint16_t)((uint32_t)W * 52 / 100);
+  return (x < xVol) ? TZ_VOLDOWN : TZ_VOLUP;
+}
+
+static touchZone_e playlistZone(uint16_t x, uint16_t y, uint16_t W, uint16_t H) {
+  // Boundaries follow touchzone_playlist.png.
+  uint16_t xCancel = (uint16_t)((uint32_t)W * 65 / 100);
+  if(x < xCancel) return TZ_CANCEL;
+  uint16_t yUp = (uint16_t)((uint32_t)H * 35 / 100);
+  uint16_t yDown = (uint16_t)((uint32_t)H * 69 / 100);
+  if(y < yUp) return TZ_UP;
+  if(y < yDown) return TZ_SELECT;
+  return TZ_DOWN;
+}
+
+void TouchScreen::_handleTap(uint16_t x, uint16_t y) {
+  displayMode_e mode = display.mode();
+  if(mode == PLAYER) {
+    switch(playerZone(x, y, _width, _height)) {
+      case TZ_PLAYLIST: display.putRequest(NEWMODE, STATIONS); break;
+      case TZ_PREV:     player.prev(); break;
+      case TZ_PLAYSTOP: player.toggle(); break;
+      case TZ_NEXT:     player.next(); break;
+      case TZ_VOLDOWN:  player.stepVol(false); break;
+      case TZ_VOLUP:    player.stepVol(true); break;
+      default: break;
+    }
+    return;
+  }
+  if(mode == STATIONS) {
+    switch(playlistZone(x, y, _width, _height)) {
+      case TZ_CANCEL: display.putRequest(NEWMODE, PLAYER); break;
+      case TZ_UP:     controlsEvent(false); break;
+      case TZ_SELECT: display.putRequest(NEWMODE, PLAYER);
+                      display.putRequest(CLOSEPLAYLIST, display.currentPlItem); break;
+      case TZ_DOWN:   controlsEvent(true); break;
+      default: break;
+    }
+    return;
+  }
+  onBtnClick(EVT_BTNCENTER);
 }
 
 void TouchScreen::flip(){
@@ -89,91 +129,55 @@ void TouchScreen::flip(){
   ts.setRotation(config.store.fliptouch?3:1);
 #endif
 #if TS_MODEL==TS_MODEL_GT911
-  ts.setRotation(config.store.fliptouch?0:2);
+  #ifdef TS_ROTATE_90
+    ts.setRotation(config.store.fliptouch?3:1);
+  #else
+    ts.setRotation(config.store.fliptouch?0:2);
+  #endif
 #endif
 }
 
 void TouchScreen::loop(){
-  uint16_t touchX, touchY;
-  static bool wastouched = true;
-  static uint32_t touchLongPress;
-  static tsDirection_e direct;
-  static uint16_t touchVol, touchStation;
   if (!_checklpdelay(20, _touchdelay)) return;
 #if TS_MODEL==TS_MODEL_GT911
   ts.read();
 #endif
   bool istouched = _istouched();
-  if(istouched){
-  #if TS_MODEL==TS_MODEL_XPT2046
-    TSPoint p = ts.getPoint();
-    touchX = map(p.x, TS_X_MIN, TS_X_MAX, 0, _width);
-    touchY = map(p.y, TS_Y_MIN, TS_Y_MAX, 0, _height);
-  #elif TS_MODEL==TS_MODEL_GT911
-    TSPoint p = ts.points[0];
-    touchX = p.x;
-    touchY = p.y;
-  #endif
-  if (!wastouched) { /*     START TOUCH     */
-      _oldTouchX = touchX;
-      _oldTouchY = touchY;
-      touchVol = touchX;
-      touchStation = touchY;
-      direct = TDS_REQUEST;
-      touchLongPress=millis();
-    } else { /*     SWIPE TOUCH     */
-      direct = _tsDirection(touchX, touchY);
-      switch (direct) {
-        case TSD_LEFT:
-        case TSD_RIGHT: {
-            touchLongPress=millis();
-            if(display.mode()==PLAYER || display.mode()==VOL){
-              int16_t xDelta = map(abs(touchVol - touchX), 0, _width, 0, TS_STEPS);
-              display.putRequest(NEWMODE, VOL);
-              if (xDelta>1) {
-                controlsEvent((touchVol - touchX)<0);
-                touchVol = touchX;
-              }
-            }
-            break;
-          }
-        case TSD_UP:
-        case TSD_DOWN: {
-            touchLongPress=millis();
-            if(display.mode()==PLAYER || display.mode()==STATIONS){
-              int16_t yDelta = map(abs(touchStation - touchY), 0, _height, 0, TS_STEPS);
-              display.putRequest(NEWMODE, STATIONS);
-              if (yDelta>1) {
-                controlsEvent((touchStation - touchY)<0);
-                touchStation = touchY;
-              }
-            }
-            break;
-          }
-        default:
-            break;
-      }
+  if(istouched) {
+    if(!_wasTouched) {
+      uint16_t touchX = 0, touchY = 0;
+    #if TS_MODEL==TS_MODEL_XPT2046
+      TSPoint p = ts.getPoint();
+      long mx = map(p.x, TS_X_MIN, TS_X_MAX, 0, _width);
+      long my = map(p.y, TS_Y_MIN, TS_Y_MAX, 0, _height);
+      if(mx < 0) mx = 0;
+      if(my < 0) my = 0;
+      if(mx >= _width) mx = _width - 1;
+      if(my >= _height) my = _height - 1;
+      touchX = (uint16_t)mx;
+      touchY = (uint16_t)my;
+    #elif TS_MODEL==TS_MODEL_GT911
+      TSPoint p = ts.points[0];
+      touchX = (p.x >= _width) ? (uint16_t)(_width - 1) : (uint16_t)p.x;
+      touchY = (p.y >= _height) ? (uint16_t)(_height - 1) : (uint16_t)p.y;
+    #endif
+      _downX = touchX;
+      _downY = touchY;
+      _downMs = millis();
+      if(config.store.dbgtouch) Serial.printf("Touch down: x=%u y=%u mode=%d\n", touchX, touchY, (int)display.mode());
     }
-    if (config.store.dbgtouch) {
-      Serial.print(", x = ");
-      Serial.print(p.x);
-      Serial.print(", y = ");
-      Serial.println(p.y);
-    }
-  }else{
-    if (wastouched) {/*     END TOUCH     */
-      if (direct == TDS_REQUEST) {
-        uint32_t pressTicks = millis()-touchLongPress;
-        if( pressTicks < BTN_PRESS_TICKS*2){
-          if(pressTicks > 50) onBtnClick(EVT_BTNCENTER);
-        }else{
-          display.putRequest(NEWMODE, display.mode() == PLAYER ? STATIONS : PLAYER);
-        }
+  } else {
+    if(_wasTouched) {
+      uint32_t pressTicks = millis() - _downMs;
+      if(pressTicks < (uint32_t)BTN_PRESS_TICKS * 2) {
+        if(pressTicks >= 20) _handleTap(_downX, _downY);
+      } else {
+        display.putRequest(NEWMODE, display.mode() == PLAYER ? STATIONS : PLAYER);
       }
-      direct = TSD_STAY;
+      if(config.store.dbgtouch) Serial.printf("Touch up: %ums\n", (unsigned)pressTicks);
     }
   }
-  wastouched = istouched;
+  _wasTouched = istouched;
 }
 
 bool TouchScreen::_checklpdelay(int m, uint32_t &tstamp) {

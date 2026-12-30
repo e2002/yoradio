@@ -2,6 +2,9 @@
 #include "../../core/options.h"
 #include "../dspcore.h"
 #include "utf8Rus.h"
+#if !defined(DSP_LCD)
+#include "yofont.h"
+#endif
 
 size_t strlen_utf8(const char* s) {
   size_t count = 0;
@@ -22,6 +25,9 @@ size_t strlen_utf8(const char* s) {
 
 char* utf8Rus(const char* str, bool uppercase) {
   static char out[BUFLEN];
+#if !defined(DSP_LCD)
+  return yofontConvertUtf8(str, uppercase, out, sizeof(out));
+#else
   int outPos = 0;
 #if defined(DSP_LCD) && !defined(LCD_RUS)
   static const char* mapD0[] = {
@@ -105,5 +111,6 @@ char* utf8Rus(const char* str, bool uppercase) {
   }
   out[outPos] = 0;
   return out;
+#endif
 }
 

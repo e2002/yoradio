@@ -20,11 +20,17 @@
 #include <WiFi.h>
 #include <WiFiClientSecure.h>
 #include <vector>
-//TODO
-#pragma GCC diagnostic push
-#pragma GCC diagnostic ignored "-Wcpp"
+// Legacy I2S/ADC APIs are still used by this audio core.
+// Suppress ESP-IDF deprecation #warning until migration to i2s_std/adc_oneshot.
+#ifndef CONFIG_ADC_SUPPRESS_DEPRECATE_WARN
+#define CONFIG_ADC_SUPPRESS_DEPRECATE_WARN 1
+#endif
+#ifndef CONFIG_I2S_SUPPRESS_DEPRECATE_WARN
+#define CONFIG_I2S_SUPPRESS_DEPRECATE_WARN 1
+#endif
 #include <driver/i2s.h>
-#pragma GCC diagnostic pop
+#undef CONFIG_I2S_SUPPRESS_DEPRECATE_WARN
+#undef CONFIG_ADC_SUPPRESS_DEPRECATE_WARN
 
 #ifdef SDFATFS_USED
 #include <SdFat.h>  // https://github.com/greiman/SdFat
@@ -161,7 +167,7 @@ protected:
     uint8_t* m_writePtr         = NULL;
     uint8_t* m_readPtr          = NULL;
     uint8_t* m_endPtr           = NULL;
-    bool     m_f_start          = true;
+    bool     m_f_isEmpty        = true;
     bool     m_f_init           = false;
     bool     m_f_psram          = false;    // PSRAM is available (and used...)
 };
@@ -202,6 +208,7 @@ public:
     uint32_t getAudioDataStartPos();
     uint32_t getFileSize();
     uint32_t getFilePos();
+    uint32_t getPlaybackFilePos();
     uint32_t getSampleRate();
     uint8_t  getBitsPerSample();
     uint8_t  getChannels();
@@ -494,10 +501,12 @@ private:
       ConnectParams(char* h, uint16_t p, Audio* a)
         : hostwoext(h), port(p), instance(a) {}
     };
-    volatile bool _connectionResult;
+    volatile bool _connectionResult = false;
+    volatile bool _connectTaskBusy = false;
     TaskHandle_t _connectTaskHandle = nullptr;
+    ConnectParams* _pendingConnect = nullptr;
     
-    const size_t    m_frameSizeWav  = 1024 * 8;
+    const size_t    m_frameSizeWav  = 1600;
     const size_t    m_frameSizeMP3  = 1600;
     const size_t    m_frameSizeAAC  = 1600;
     const size_t    m_frameSizeFLAC = 4096 * 4;
@@ -585,7 +594,15 @@ private:
     int16_t         m_pidOfAAC;
     uint8_t         m_packetBuff[m_tsPacketSize];
     int16_t         m_pesDataLength = 0;
-    uint16_t  vuLeft, vuRight;
+    uint16_t  vuLeft = 0, vuRight = 0;
+    uint32_t  m_id3SkipBytes = 0;
+    uint16_t  m_decodeErrCount = 0;
+    uint32_t  m_decodeErrWindowStart = 0;
+    uint32_t  m_lastAutoReconnectMs = 0;
+    bool      m_f_reconnectRequested = false;
+    uint8_t   m_vuSamples[2][4][8] = {};
+    uint8_t   m_vuCnt1 = 0, m_vuCnt2 = 0, m_vuCnt3 = 0, m_vuCnt4 = 0;
+    bool      m_vuUpdate = false;
 };
 
 //----------------------------------------------------------------------------------------------------------------------

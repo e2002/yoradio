@@ -29,7 +29,7 @@ void TAMC_GT911::reset() {
   // attachInterrupt(pinInt, TAMC_GT911::onInterrupt, RISING);
   delay(50);
   readBlockData(configBuf, GT911_CONFIG_START, GT911_CONFIG_SIZE);
-  setResolution(width, height);
+  if (width && height) setResolution(width, height);
 }
 void TAMC_GT911::calculateChecksum() {
   uint8_t checksum = 0;
@@ -52,6 +52,8 @@ void TAMC_GT911::setRotation(uint8_t rot) {
   rotation = rot;
 }
 void TAMC_GT911::setResolution(uint16_t _width, uint16_t _height) {
+  width = _width;
+  height = _height;
   configBuf[GT911_X_OUTPUT_MAX_LOW - GT911_CONFIG_START] = lowByte(_width);
   configBuf[GT911_X_OUTPUT_MAX_HIGH - GT911_CONFIG_START] = highByte(_width);
   configBuf[GT911_Y_OUTPUT_MAX_LOW - GT911_CONFIG_START] = lowByte(_height);
@@ -107,6 +109,12 @@ TP_Point TAMC_GT911::readPoint(uint8_t *data) {
       temp = x;
       x = y;
       y = height - temp;
+      break;
+    case ROTATION_IDENTITY:
+      break;
+    case ROTATION_INVERT_XY:
+      x = (x < width) ? (width - 1 - x) : 0;
+      y = (y < height) ? (height - 1 - y) : 0;
       break;
     default:
       break;

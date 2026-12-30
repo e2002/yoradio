@@ -34,25 +34,25 @@ class Widget{
     void lock(bool lck=true) { _locked = lck; if(_locked) _reset(); if(_locked && _active) _clear();  }
     void unlock() { _locked = false; }
     bool locked() { return _locked; }
-    void moveTo(MoveConfig mv){
+    void moveTo(MoveConfig mv, bool redraw = true){
       if(mv.width<0) return;
       _moved = true;
-      if(_active && !_locked) _clear();
+      if(redraw && _active && !_locked) _clear();
       _config.left = mv.x;
       _config.top = mv.y;
       if(mv.width>0) _width = mv.width;
       _reset();
-      _draw();
+      if(redraw) _draw();
     }
-    void moveBack(){
+    void moveBack(bool redraw = true){
       if(!_moved) return;
-      if(_active && !_locked) _clear();
+      if(redraw && _active && !_locked) _clear();
       _config.left = _backMove.x;
       _config.top = _backMove.y;
       _width = _backMove.width;
       _moved = false;
       _reset();
-      _draw();
+      if(redraw) _draw();
     }
   protected:
     bool _active, _moved, _locked;
@@ -159,14 +159,24 @@ class VuWidget: public Widget {
     using Widget::init;
     void init(WidgetConfig wconf, VUBandsConfig bands, uint16_t vumaxcolor, uint16_t vumincolor, uint16_t bgcolor);
     void loop();
+    void invalidate() { _reset(); }
   protected:
     #if !defined(DSP_LCD) && !defined(DSP_OLED)
-      Canvas *_canvas;
+      Canvas *_canvas = nullptr;
     #endif
-    VUBandsConfig _bands;
-    uint16_t _vumaxcolor, _vumincolor;
+    VUBandsConfig _bands = {};
+    uint16_t _vumaxcolor = 0, _vumincolor = 0;
+    uint16_t _measL = 0, _measR = 0;
+    uint32_t _lastUpdate = 0;
+    bool _drawn = false;
     void _draw();
     void _clear();
+    void _reset();
+    #if !defined(DSP_LCD) && !defined(DSP_OLED)
+      void _drawVerticalChannel(uint16_t x, uint16_t oldMeas, uint16_t newMeas,
+                                uint16_t dimension, bool force);
+      void _drawCanvas();
+    #endif
 };
 
 class NumWidget: public TextWidget {
@@ -205,6 +215,9 @@ class ClockWidget: public Widget {
   public:
     using Widget::init;
     void init(WidgetConfig wconf, uint16_t fgcolor, uint16_t bgcolor);
+    void loop();
+    void startScreensaver();
+    void stopScreensaver();
     void draw(bool force=false);
     uint8_t textsize(){ return _config.textsize; }
     void clear(){ _clearClock(); }
@@ -224,16 +237,26 @@ class ClockWidget: public Widget {
     bool dots = true;
     bool _fullclock;
     psFrameBuffer* _fb=nullptr;
+    int16_t _animX = 0, _animY = 0;
+    int16_t _animAccX = 0, _animAccY = 0;
+    int16_t _animVX = 0, _animVY = 0;
+    uint32_t _animLast = 0;
+    uint32_t _animTransferUs = 0;
+    bool _animating = false;
     void _draw();
     void _clear();
     void _reset();
     void _getTimeBounds();
-    void _printClock(bool force=false);
+    void _printClock(bool force=false, bool clear=true, bool toggleDots=true);
     void _clearClock();
     bool _getTime();
     uint16_t _left();
     uint16_t _top();
     void _begin();
+    void _getAnimBounds(int16_t &minX, int16_t &maxX, int16_t &minY, int16_t &maxY);
+    void _animate(uint16_t elapsedMs);
+    void _deflectAfterBounce(bool hitX, bool hitY);
+    void _moveAnimated(uint16_t x, uint16_t y);
 };
 
 class BitrateWidget: public Widget {

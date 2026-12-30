@@ -58,9 +58,11 @@ constexpr uint8_t nrOfButtons = sizeof(button) / sizeof(button[0]);
 
 #include "../IRremoteESP8266/IRrecv.h"
 #include "../IRremoteESP8266/IRremoteESP8266.h"
+#ifndef IRREMOTE_MIN
 #include "../IRremoteESP8266/IRac.h"
 #include "../IRremoteESP8266/IRtext.h"
 #include "../IRremoteESP8266/IRutils.h"
+#endif
 uint8_t irVolRepeat = 0;
 //const uint16_t kCaptureBufferSize = 1024;
 const uint16_t kMinUnknownSize = 12;
@@ -116,6 +118,7 @@ void initControls() {
     button[i].attachLongPressStop([](void* p) {
       onBtnLongPressStop((int)p);
     }, (void*)i);
+    button[i].setDebounceTicks(BTN_DEBOUNCE_TICKS);
     button[i].setClickTicks(BTN_CLICK_TICKS);
     button[i].setPressTicks(BTN_PRESS_TICKS);
   }
@@ -125,7 +128,9 @@ void initControls() {
 #endif
 #if IR_PIN!=255
   pinMode(IR_PIN, INPUT);
+#ifndef IRREMOTE_MIN
   assert(irutils::lowLevelSanityCheck() == 0);
+#endif
 #if DECODE_HASH
   irrecv.setUnknownThreshold(kMinUnknownSize);
 #endif  // DECODE_HASH
@@ -147,7 +152,7 @@ void loopControls() {
 #if ISPUSHBUTTONS
   for (unsigned i = 0; i < nrOfButtons; i++)
   {
-    if ((i == 0 && BTN_LEFT == 255) || (i == 1 && BTN_CENTER == 255) || (i == 2 && BTN_RIGHT == 255) || (i == 3 && ENC_BTNB == 255) || (i == 4 && BTN_UP == 255) || (i == 5 && BTN_DOWN == 255) || (i == 6 && ENC2_BTNB == 255)) continue;
+    if ((i == 0 && BTN_LEFT == 255) || (i == 1 && BTN_CENTER == 255) || (i == 2 && BTN_RIGHT == 255) || (i == 3 && ENC_BTNB == 255) || (i == 4 && BTN_UP == 255) || (i == 5 && BTN_DOWN == 255) || (i == 6 && ENC2_BTNB == 255) || (i == 7 && BTN_MODE == 255)) continue;
     button[i].tick();
     if (lpId >= 0) {
       if (DSP_MODEL == DSP_DUMMY && (lpId == 4 || lpId == 5)) continue;
@@ -190,7 +195,7 @@ void encodersLoop(yoEncoder *enc, bool first){
           return;
         }
         display.putRequest(NEWMODE, STATIONS);
-        while(display.mode() != STATIONS) {delay(10);}
+        return;
       }
       controlsEvent(encoderDelta > 0, encoderDelta);
     }
@@ -212,6 +217,21 @@ void encoder2Loop() {
 #endif
 
 #if IR_PIN!=255
+#ifdef IRREMOTE_MIN
+static const char* irTypeName(decode_type_t type) {
+  switch(type) {
+    case NEC:
+    case NEC_LIKE: return "NEC";
+    case RC5:
+    case RC5X: return "RC5";
+    case RC6: return "RC6";
+    case SONY:
+    case SONY_38K: return "SONY";
+    default: return "UNKNOWN";
+  }
+}
+#endif
+
 void irBlink() {
   if(REAL_LEDBUILTIN==255) return;
   if (player.status() == STOPPED) {
@@ -237,10 +257,14 @@ void irLoop() {
   if (irrecv.decode(&irResults)) {
     if(irResults.value<256) return;
     if (netserver.irRecordEnable) {
+#ifndef IRREMOTE_MIN
       Serial.print(resultToHumanReadableBasic(&irResults));
       Serial.println("--------------------------");
-      config.ircodes.irVals[config.irindex][config.irchck]=irResults.value;
       netserver.irToWs(typeToString(irResults.decode_type, irResults.repeat).c_str(), irResults.value);
+#else
+      netserver.irToWs(irTypeName(irResults.decode_type), irResults.value);
+#endif
+      config.ircodes.irVals[config.irindex][config.irchck]=irResults.value;
       return;
     }
     if (!irResults.repeat/* && irResults.command!=0*/) {
@@ -499,15 +523,9 @@ void onBtnClick(int id) {
         }
         if (display.mode() == SCREENSAVER || display.mode() == SCREENBLANK) {
           display.putRequest(NEWMODE, PLAYER);
-          #ifdef DSP_LCD
-            delay(200);
-          #endif
         }
         if (display.mode() == STATIONS) {
           display.putRequest(NEWMODE, PLAYER);
-          #ifdef DSP_LCD
-            delay(200);
-          #endif
           display.putRequest(CLOSEPLAYLIST, display.currentPlItem);
           //player.sendCommand({PR_PLAY, display.currentPlItem});
         }

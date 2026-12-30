@@ -7,6 +7,9 @@
 #include "config.h"
 #include "controls.h"
 #include "telnet.h"
+#include "network.h"
+#include "timekeeper.h"
+#include "storage.h"
 
 #if DSP_MODEL==DSP_DUMMY
 #define DUMMYDISPLAY
@@ -14,9 +17,49 @@
 
 CommandHandler cmd;
 
+void CommandHandler::init() {
+  if (_queue == nullptr) {
+    _queue = xQueueCreate(8, sizeof(cmdRequest_t));
+  }
+}
+
+bool CommandHandler::post(const char *command, const char *value, uint8_t cid) {
+  if (command == nullptr) return false;
+  if (value == nullptr) value = "";
+  if (strlen(command) >= sizeof(cmdRequest_t::command) ||
+      strlen(value) >= sizeof(cmdRequest_t::value)) return false;
+  if (_queue == nullptr) init();
+  if (_queue == nullptr) return false;
+  cmdRequest_t request;
+  strlcpy(request.command, command, sizeof(request.command));
+  strlcpy(request.value, value, sizeof(request.value));
+  request.cid = cid;
+  return xQueueSend(_queue, &request, 0) == pdTRUE;
+}
+
+void CommandHandler::loop() {
+  if (_queue == nullptr) return;
+  cmdRequest_t request;
+  for (uint8_t i = 0; i < 4 && xQueueReceive(_queue, &request, 0) == pdTRUE; i++) {
+    exec(request.command, request.value, request.cid);
+  }
+}
+
 bool CommandHandler::exec(const char *command, const char *value, uint8_t cid) {
   if (strEquals(command, "start"))    { player.sendCommand({PR_PLAY, config.lastStation()}); return true; }
   if (strEquals(command, "stop"))     { player.sendCommand({PR_STOP, 0}); return true; }
+  if (strEquals(command, "turnoff"))  {
+    uint8_t sst = config.store.smartstart;
+    config.setDspOn(0);
+    player.sendCommand({PR_STOP, 0});
+    config.saveValue(&config.store.smartstart, sst);
+    return true;
+  }
+  if (strEquals(command, "turnon"))   {
+    config.setDspOn(1);
+    if (config.store.smartstart == 1) player.sendCommand({PR_PLAY, config.lastStation()});
+    return true;
+  }
   if (strEquals(command, "toggle"))   { player.toggle(); return true; }
   if (strEquals(command, "prev"))     { player.prev(); return true; }
   if (strEquals(command, "next"))     { player.next(); return true; }
@@ -43,7 +86,12 @@ bool CommandHandler::exec(const char *command, const char *value, uint8_t cid) {
   }
   if (strEquals(command, "dspon"))     { config.setDspOn(atoi(value)!=0); return true; }
   if (strEquals(command, "dim"))       { int d=atoi(value); config.store.brightness = (uint8_t)(d < 0 ? 0 : (d > 100 ? 100 : d)); config.setBrightness(true); return true; }
-  if (strEquals(command, "clearspiffs")){ config.spiffsCleanup(); config.saveValue(&config.store.play_mode, static_cast<uint8_t>(PM_WEB)); return true; }
+  if (strEquals(command, "clearspiffs")){
+    config.spiffsCleanup();
+    config.saveValue(&config.store.play_mode, static_cast<uint8_t>(PM_WEB));
+    timekeeper.waitAndDo(1, rebootTime);
+    return true;
+  }
   /*********************************************/
   /****************** WEBSOCKET ****************/
   /*********************************************/
@@ -71,6 +119,7 @@ bool CommandHandler::exec(const char *command, const char *value, uint8_t cid) {
   if (strEquals(command, "screensaverplayingenabled")){ config.setScreensaverPlayingEnabled(static_cast<bool>(atoi(value))); return true; }
   if (strEquals(command, "screensaverplayingtimeout")){ config.setScreensaverPlayingTimeout(static_cast<uint16_t>(atoi(value))); return true; }
   if (strEquals(command, "screensaverplayingblank"))  { config.setScreensaverPlayingBlank(static_cast<bool>(atoi(value))); return true; }
+  if (strEquals(command, "screensaverclockspeed"))    { config.setScreensaverClockSpeed(static_cast<uint8_t>(atoi(value))); return true; }
   if (strEquals(command, "abuff")){ config.saveValue(&config.store.abuff, static_cast<uint16_t>(atoi(value))); return true; }
   if (strEquals(command, "telnet")){ config.saveValue(&config.store.telnet, static_cast<bool>(atoi(value))); telnet.toggle(); return true; }
   if (strEquals(command, "watchdog")){ config.saveValue(&config.store.watchdog, static_cast<bool>(atoi(value))); return true; }
@@ -98,7 +147,7 @@ bool CommandHandler::exec(const char *command, const char *value, uint8_t cid) {
   if (strEquals(command, "balance")) { config.setBalance(static_cast<uint8_t>(atoi(value))); return true; }
   if (strEquals(command, "reboot"))  { ESP.restart(); return true; }
   if (strEquals(command, "boot"))    { ESP.restart(); return true; }
-  if (strEquals(command, "format"))  { SPIFFS.format(); ESP.restart(); return true; }
+  if (strEquals(command, "format"))  { StorageGuard _fs; SPIFFS.format(); ESP.restart(); return true; }
   if (strEquals(command, "submitplaylist"))  { player.sendCommand({PR_STOP, 0}); return true; }
 
 #if IR_PIN!=255

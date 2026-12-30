@@ -1,3 +1,5 @@
+#include "../core/irmode.h"
+#if !defined(IRREMOTE_MIN)
 // Copyright 2017-2021 David Conran
 
 #include "IRutils.h"
@@ -1436,3 +1438,5 @@ namespace irutils {
     return result;
   }
 }  // namespace irutils
+
+#endif // !IRREMOTE_MIN

@@ -5,37 +5,43 @@
 #include "esp_log.h"
 #define LOG_TAG "yoEncoder"
 
+#include "../core/options.h"
 #include "yoEncoder.h"
 
 void IRAM_ATTR yoEncoder::readEncoder_ISR()
 {
-
+	unsigned long nowUs = micros();
 	unsigned long now = millis();
 	portENTER_CRITICAL_ISR(&(this->mux));
 	if (this->isEnabled)
 	{
-		// code from https://www.circuitsathome.com/mcu/reading-rotary-encoder-on-arduino/
-		/**/
-		this->old_AB <<= 2; //remember previous state
-
 		int8_t ENC_PORT = ((digitalRead(this->encoderBPin)) ? (1 << 1) : 0) | ((digitalRead(this->encoderAPin)) ? (1 << 0) : 0);
+		if((this->old_AB & 0x03) == (uint8_t)ENC_PORT) {
+			portEXIT_CRITICAL_ISR(&(this->mux));
+			return;
+		}
+		// Always keep the real Gray-code state chain, but rate-limit counting
+		// so fast contact bounce cannot produce extra steps or break sequence.
+		this->old_AB <<= 2;
+		this->old_AB |= (ENC_PORT & 0x03);
+		if((unsigned long)(nowUs - this->lastTransitionMicros) < (unsigned long)ENC_DEBOUNCE_MS * 1000UL) {
+			portEXIT_CRITICAL_ISR(&(this->mux));
+			return;
+		}
+		this->lastTransitionMicros = nowUs;
 
-		this->old_AB |= (ENC_PORT & 0x03); //add current state
-
-		//this->encoder0Pos += ( this->enc_states[( this->old_AB & 0x0f )]);
 		int8_t currentDirection = (this->enc_states[(this->old_AB & 0x0f)]); //-1,0 or 1
-
 		if (currentDirection != 0)
 		{
 			long prevRotaryPosition = this->encoder0Pos / this->encoderSteps;
-			this->encoder0Pos += currentDirection;
+			this->encoder0Pos = this->encoder0Pos + currentDirection;
 			long newRotaryPosition = this->encoder0Pos / this->encoderSteps;
 
 			if (newRotaryPosition != prevRotaryPosition && rotaryAccelerationCoef > 1)
 			{
 				//additional movements cause acceleration?
 				// at X ms, there should be no acceleration.
-				unsigned long accelerationLongCutoffMillis = 200;
+				unsigned long accelerationLongCutoffMillis = ENC_ACCEL_CUTOFF_MS;
 				// at Y ms, we want to have maximum acceleration
 				unsigned long accelerationShortCutffMillis = 4;
 
@@ -56,11 +62,11 @@ void IRAM_ATTR yoEncoder::readEncoder_ISR()
 						}
 						if (currentDirection > 0)
 						{
-							this->encoder0Pos += rotaryAccelerationCoef / millisAfterLastMotion;
+							this->encoder0Pos = this->encoder0Pos + rotaryAccelerationCoef / millisAfterLastMotion;
 						}
 						else
 						{
-							this->encoder0Pos -= rotaryAccelerationCoef / millisAfterLastMotion;
+							this->encoder0Pos = this->encoder0Pos - rotaryAccelerationCoef / millisAfterLastMotion;
 						}
 					}
 				}
@@ -77,7 +83,6 @@ void IRAM_ATTR yoEncoder::readEncoder_ISR()
 	}
 	portEXIT_CRITICAL_ISR(&(this->mux));
 }
-
 
 yoEncoder::yoEncoder(uint8_t encoder_APin, uint8_t encoder_BPin, uint8_t encoderSteps, bool internalPullup)
 {
@@ -128,6 +133,8 @@ void yoEncoder::setup(void (*ISR_callback)(void))
 void yoEncoder::begin()
 {
 	this->lastReadEncoder0Pos = 0;
+	this->old_AB = ((digitalRead(this->encoderBPin)) ? (1 << 1) : 0) | ((digitalRead(this->encoderAPin)) ? (1 << 0) : 0);
+	this->lastTransitionMicros = 0;
 }
 
 void yoEncoder::reset(long newValue_)

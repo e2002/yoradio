@@ -235,6 +235,38 @@ Work is in progress...
 
 ---
 ## Version history
+#### v0.10.100
+##### Fixed
+- Improved web/WS/OTA/SD stability: removed blocking calls and races, added safe parsers and size checks, playlist import is fully validated before replacing the existing playlist.
+- Fixed freezes and regressions in SD/SPIFFS handling: `StorageGuard`, correct Web ↔ SD switching, safe mount/unmount.
+- Audio: skip embedded ID3v2 tags, auto-reconnect after a series of decode errors, fixes for URL/chunk/header parsing and `latinToUTF8()`.
+- VS1053: fixed volume/EQ, linear volume mapping, added DREQ timeout (`VS1053_DREQ_TIMEOUT_MS`).
+- GT911: fixed `setResolution()` and coordinate rotation; removed swipe gestures, control is now tap-based — see `TOUCHZONES.md` for details.
+- ST7796 display: fixed init sequence, sleep/wake, backlight and SPI frequency; removed artifacts and stuttering.
+- Restored plugin support; example plugin: `examples/plugins/HelloPlugin`.
+- Time synchronization fixes.
+- Other bug fixes and minor improvements.
+
+##### Сhanges
+- Optimized VU meter: incremental drawing, less load on SPI/DspTask.
+- Smooth screensaver clock movement instead of updating once a minute; screensaver clock speed is now configurable in the web interface.
+- Encoders and buttons: added debounce and acceleration cutoff (`ENC_DEBOUNCE_MS`, `ENC_ACCEL_CUTOFF_MS`, `BTN_DEBOUNCE_TICKS`).
+
+##### New
+- Added QSPI display NV3041A/ST3401A (`DSP_NV3041A`), `Adafruit_NV3041A` driver.
+- Added JC4827W543C (ESP32-S3) board support and a preset for it in the myoptions generator.
+- Added ESP32-S3 Dev board support to the generator, plus presets for JC4827W543C (I2S/VS1053), ESP32-2432S028R and ESP32-3248S035C.
+- Project-owned `glcdfont.c` font renderer: patching the Adafruit_GFX library is no longer required.
+- Added display text codepage selection via `DSP_CODEPAGE` in `options.h` / `myoptions.h`:
+  - `DSP_CODEPAGE_CP1251` (default; Russian/Ukrainian/Belarusian/Bulgarian/Serbian),
+  - `DSP_CODEPAGE_CP1252` (Western Europe: English, German, French, Spanish, Italian, Portuguese),
+  - `DSP_CODEPAGE_CP1250` (Central Europe: Polish, Czech, Slovak, Hungarian, Romanian, Croatian),
+  - `DSP_CODEPAGE_CP1254` (Turkish).
+  - UTF-8 transcoding with fallback/transliteration.
+- Added font table generator `fonts/make_glcd_codepages.py` and visual editor `fonts/glyph-editor.html` with `.h`/`glyph_overrides.json` export; see `fonts/README.md` for details.
+
+**More details in:** [RELEASE_NOTES_EN_(v0.10.100).md](RELEASE_NOTES_EN_(v0.10.100).md)
+
 #### v0.9.720
 - PR #211 https://github.com/e2002/yoradio/pull/211
 - fix packets lost in HLS-TS

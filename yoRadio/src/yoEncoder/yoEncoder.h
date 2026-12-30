@@ -39,6 +39,7 @@ private:
 	long _maxEncoderValue = 1 << 15;
 
 	uint8_t old_AB;
+	unsigned long lastTransitionMicros = 0;
 	long lastReadEncoder0Pos;
 	
 	int8_t enc_states[16] = {0, -1, 1, 0, 1, 0, 0, -1, -1, 0, 0, 1, 0, 1, -1, 0};

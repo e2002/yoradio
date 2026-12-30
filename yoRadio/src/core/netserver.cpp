@@ -12,6 +12,7 @@
 #include "controls.h"
 #include "commandhandler.h"
 #include "timekeeper.h"
+#include "storage.h"
 #include "../displays/dspcore.h"
 #include "../displays/widgets/widgetsconfig.h" //BitrateFormat
 
@@ -26,8 +27,7 @@
 #define MIN_MALLOC 24112
 #endif
 #ifndef NSQ_SEND_DELAY
-  //#define NSQ_SEND_DELAY       portMAX_DELAY
-  #define NSQ_SEND_DELAY       pdMS_TO_TICKS(300)
+  #define NSQ_SEND_DELAY       0
 #endif
 #ifndef NS_QUEUE_TICKS
   //#define NS_QUEUE_TICKS pdMS_TO_TICKS(2)
@@ -53,6 +53,55 @@ void handleNotFound(AsyncWebServerRequest * request);
 void onWsEvent(AsyncWebSocket *server, AsyncWebSocketClient *client, AwsEventType type, void *arg, uint8_t *data, size_t len);
 
 bool  shouldReboot  = false;
+
+struct UploadCtx {
+  bool failed;
+  int errorCode;
+  size_t limit;
+  size_t total;
+  int lastProgress;
+};
+
+static UploadCtx* uploadCtx(AsyncWebServerRequest *request) {
+  if(request->_tempObject == NULL) {
+    request->_tempObject = calloc(1, sizeof(UploadCtx));
+  }
+  return (UploadCtx*)request->_tempObject;
+}
+
+static void jsonEscape(const char* src, char* dst, size_t dstSize) {
+  if(dst == NULL || dstSize == 0) return;
+  if(src == NULL) src = "";
+  size_t j = 0;
+  for(size_t i = 0; src[i] != 0 && j + 1 < dstSize; i++) {
+    unsigned char c = (unsigned char)src[i];
+    const char* rep = NULL;
+    switch(c) {
+      case '"': rep = "\\\""; break;
+      case '\\': rep = "\\\\"; break;
+      case '\n': rep = "\\n"; break;
+      case '\r': rep = "\\r"; break;
+      case '\t': rep = "\\t"; break;
+      case '\b': rep = "\\b"; break;
+      case '\f': rep = "\\f"; break;
+      default: break;
+    }
+    if(rep != NULL) {
+      if(j + 2 >= dstSize) break;
+      dst[j++] = rep[0];
+      dst[j++] = rep[1];
+    } else if(c < 0x20) {
+      if(j + 6 >= dstSize) break;
+      int n = snprintf(dst + j, dstSize - j, "\\u%04x", (unsigned)c);
+      if(n < 0) break;
+      j += (size_t)n;
+    } else {
+      dst[j++] = (char)c;
+    }
+  }
+  dst[j] = '\0';
+}
+
 #ifdef MQTT_ROOT_TOPIC
 //Ticker mqttplaylistticker;
 bool  mqttplaylistblock = false;
@@ -65,7 +114,7 @@ void mqttplaylistSend() {
 #endif
 
 char* updateError() {
-  sprintf(netserver.nsBuf, "Update failed with error (%d)<br /> %s", (int)Update.getError(), Update.errorString());
+  snprintf(netserver.nsBuf, sizeof(netserver.nsBuf), "Update failed with error (%d)<br /> %s", (int)Update.getError(), Update.errorString());
   return netserver.nsBuf;
 }
 
@@ -74,9 +123,13 @@ bool NetServer::begin(bool quiet) {
   if(!quiet) Serial.print("##[BOOT]#\tnetserver.begin\t");
   importRequest = IMDONE;
   irRecordEnable = false;
-  playerBufMax = psramInit()?300000:1600 * config.store.abuff;
-  nsQueue = xQueueCreate( 20, sizeof( nsRequestParams_t ) );
-  while(nsQueue==NULL){;}
+  if(psramInit()) {
+    playerBufMax = 300000 > 16384 ? 300000 - 16384 : 0;
+  } else {
+    playerBufMax = config.store.abuff > 1 ? 1600 * (uint32_t)config.store.abuff - 1600 : 0;
+  }
+  nsQueue = xQueueCreate( 32, sizeof( nsRequestParams_t ) );
+  while(nsQueue==NULL){ delay(1); }
 
   webserver.on("/", HTTP_ANY, handleIndex);
   webserver.onNotFound(handleNotFound);
@@ -96,45 +149,27 @@ bool NetServer::begin(bool quiet) {
   return true;
 }
 
-size_t NetServer::chunkedHtmlPageCallback(uint8_t* buffer, size_t maxLen, size_t index){
-  File requiredfile;
-  bool sdpl = strcmp(netserver.chunkedPathBuffer, PLAYLIST_SD_PATH) == 0;
+void NetServer::sendFileResponse(AsyncWebServerRequest *request, const char * path) {
+  StorageGuard _fs;
+  File file;
+  bool sdpl = strcmp(path, PLAYLIST_SD_PATH) == 0;
   if(sdpl){
-    requiredfile = config.SDPLFS()->open(netserver.chunkedPathBuffer, "r");
+    file = config.SDPLFS()->open(path, "r");
   }else{
-    requiredfile = SPIFFS.open(netserver.chunkedPathBuffer, "r");
+    file = SPIFFS.open(path, "r");
   }
-  if (!requiredfile) return 0;
-  size_t filesize = requiredfile.size();
-  size_t needread = filesize - index;
-  if (!needread) {
-    requiredfile.close();
-    display.unlock();
-    return 0;
+  if(!file){
+    request->send(404, "text/plain", "Not found");
+    return;
   }
-  #ifdef MAX_PL_READ_BYTES
-    if(maxLen>MAX_PL_READ_BYTES) maxLen=MAX_PL_READ_BYTES;
-  #endif
-  size_t canread = (needread > maxLen) ? maxLen : needread;
-  DBGVB("[%s] seek to %d in %s and read %d bytes with maxLen=%d", __func__, index, netserver.chunkedPathBuffer, canread, maxLen);
-  //netserver.loop();
-  requiredfile.seek(index, SeekSet);
-  requiredfile.read(buffer, canread);
-  index += canread;
-  if (requiredfile) requiredfile.close();
-  return canread;
-}
-
-void NetServer::chunkedHtmlPage(const String& contentType, AsyncWebServerRequest *request, const char * path) {
-  memset(chunkedPathBuffer, 0, sizeof(chunkedPathBuffer));
-  strlcpy(chunkedPathBuffer, path, sizeof(chunkedPathBuffer)-1);
-  AsyncWebServerResponse *response;
-  #ifndef NETSERVER_LOOP1
-  display.lock();
-  #endif
-  response = request->beginChunkedResponse(contentType, chunkedHtmlPageCallback);
-  response->addHeader("Cache-Control","max-age=31536000");
-  request->send(response);
+  AsyncWebServerResponse *response = request->beginResponse(file, path, "application/octet-stream");
+  if(response){
+    response->addHeader("Cache-Control","no-cache");
+    request->send(response);
+  }else{
+    file.close();
+    request->send(404, "text/plain", "Not found");
+  }
 }
 
 #ifndef DSP_NOT_FLIPPED
@@ -164,13 +199,13 @@ void NetServer::processQueue(){
   nsRequestParams_t request;
   if(xQueueReceive(nsQueue, &request, NS_QUEUE_TICKS)){
     uint8_t clientId = request.clientId;
+    char jesc[BUFLEN * 2];
     wsBuf[0]='\0';
     switch (request.type) {
       case PLAYLIST:        getPlaylist(clientId); break;
       case PLAYLISTSAVED:   {
         #ifdef USE_SD
         if(config.getMode()==PM_SDCARD) {
-        //  config.indexSDPlaylist();
           config.initSDPlaylist();
         }
         #endif
@@ -236,19 +271,20 @@ void NetServer::processQueue(){
           return; 
           break;
         }
-      case GETSYSTEM:     sprintf (wsBuf, "{\"sst\":%d,\"aif\":%d,\"vu\":%d,\"softr\":%d,\"vut\":%d,\"mdns\":\"%s\",\"ipaddr\":\"%s\", \"abuff\": %d, \"telnet\": %d, \"watchdog\": %d }", 
+      case GETSYSTEM:     jsonEscape(config.store.mdnsname, jesc, sizeof(jesc));
+                                  snprintf(wsBuf, sizeof(wsBuf), "{\"sst\":%d,\"aif\":%d,\"vu\":%d,\"softr\":%d,\"vut\":%d,\"mdns\":\"%s\",\"ipaddr\":\"%s\", \"abuff\": %d, \"telnet\": %d, \"watchdog\": %d }", 
                                   config.store.smartstart != 2, 
                                   config.store.audioinfo, 
                                   config.store.vumeter, 
                                   config.store.softapdelay,
                                   config.vuThreshold,
-                                  config.store.mdnsname,
+                                  jesc,
                                   config.ipToStr(WiFi.localIP()),
                                   config.store.abuff,
                                   config.store.telnet,
                                   config.store.watchdog); 
                                   break;
-      case GETSCREEN:     sprintf (wsBuf, "{\"flip\":%d,\"inv\":%d,\"nump\":%d,\"tsf\":%d,\"tsd\":%d,\"dspon\":%d,\"br\":%d,\"con\":%d,\"scre\":%d,\"scrt\":%d,\"scrb\":%d,\"scrpe\":%d,\"scrpt\":%d,\"scrpb\":%d}", 
+      case GETSCREEN:     sprintf (wsBuf, "{\"flip\":%d,\"inv\":%d,\"nump\":%d,\"tsf\":%d,\"tsd\":%d,\"dspon\":%d,\"br\":%d,\"con\":%d,\"scre\":%d,\"scrt\":%d,\"scrb\":%d,\"scrpe\":%d,\"scrpt\":%d,\"scrpb\":%d,\"scrspd\":%d}", 
                                   config.store.flipscreen, 
                                   config.store.invertdisplay, 
                                   config.store.numplaylist, 
@@ -262,23 +298,28 @@ void NetServer::processQueue(){
                                   config.store.screensaverBlank,
                                   config.store.screensaverPlayingEnabled,
                                   config.store.screensaverPlayingTimeout,
-                                  config.store.screensaverPlayingBlank);
+                                  config.store.screensaverPlayingBlank,
+                                  config.store.screensaverClockSpeed);
                                   break;
-      case GETTIMEZONE:   sprintf (wsBuf, "{\"tzh\":%d,\"tzm\":%d,\"sntp1\":\"%s\",\"sntp2\":\"%s\", \"timeint\":%d,\"timeintrtc\":%d}", 
-                                  config.store.tzHour, 
-                                  config.store.tzMin, 
-                                  config.store.sntp1, 
-                                  config.store.sntp2,
-                                  config.store.timeSyncInterval,
-                                  config.store.timeSyncIntervalRTC); 
+      case GETTIMEZONE:   {
+                                  jsonEscape(config.store.sntp1, jesc, sizeof(jesc));
+                                  snprintf(wsBuf, sizeof(wsBuf), "{\"tzh\":%d,\"tzm\":%d,\"sntp1\":\"%s\",", config.store.tzHour, config.store.tzMin, jesc);
+                                  jsonEscape(config.store.sntp2, jesc, sizeof(jesc));
+                                  size_t wl = strlen(wsBuf);
+                                  snprintf(wsBuf + wl, sizeof(wsBuf) - wl, "\"sntp2\":\"%s\", \"timeint\":%d,\"timeintrtc\":%d}", jesc, config.store.timeSyncInterval, config.store.timeSyncIntervalRTC);
                                   break;
-      case GETWEATHER:    sprintf (wsBuf, "{\"wen\":%d,\"wlat\":\"%s\",\"wlon\":\"%s\",\"wkey\":\"%s\",\"wint\":%d}", 
-                                  config.store.showweather, 
-                                  config.store.weatherlat, 
-                                  config.store.weatherlon, 
-                                  config.store.weatherkey,
-                                  config.store.weatherSyncInterval); 
+                                }
+      case GETWEATHER:    {
+                                  jsonEscape(config.store.weatherlat, jesc, sizeof(jesc));
+                                  snprintf(wsBuf, sizeof(wsBuf), "{\"wen\":%d,\"wlat\":\"%s\",", config.store.showweather, jesc);
+                                  size_t wl = strlen(wsBuf);
+                                  jsonEscape(config.store.weatherlon, jesc, sizeof(jesc));
+                                  snprintf(wsBuf + wl, sizeof(wsBuf) - wl, "\"wlon\":\"%s\",", jesc);
+                                  wl = strlen(wsBuf);
+                                  jsonEscape(config.store.weatherkey, jesc, sizeof(jesc));
+                                  snprintf(wsBuf + wl, sizeof(wsBuf) - wl, "\"wkey\":\"%s\",\"wint\":%d}", jesc, config.store.weatherSyncInterval);
                                   break;
+                                }
       case GETCONTROLS:   sprintf (wsBuf, "{\"vols\":%d,\"enca\":%d,\"irtl\":%d,\"skipup\":%d}", 
                                   config.store.volsteps, 
                                   config.store.encacc, 
@@ -287,27 +328,30 @@ void NetServer::processQueue(){
                                   break;
       case DSPON:         sprintf (wsBuf, "{\"dspontrue\":%d}", 1); break;
       case STATION:       requestOnChange(STATIONNAME, clientId); requestOnChange(ITEM, clientId); break;
-      case STATIONNAME:   sprintf (wsBuf, "{\"payload\":[{\"id\":\"nameset\", \"value\": \"%s\"}]}", config.station.name); break;
-      case ITEM:          sprintf (wsBuf, "{\"current\": %d}", config.lastStation()); break;
-      case TITLE:         sprintf (wsBuf, "{\"payload\":[{\"id\":\"meta\", \"value\": \"%s\"}]}", config.station.title); telnet.printf("##CLI.META#: %s\n> ", config.station.title); break;
-      case VOLUME:        sprintf (wsBuf, "{\"payload\":[{\"id\":\"volume\", \"value\": %d}]}", config.store.volume); telnet.printf("##CLI.VOL#: %d\n", config.store.volume); break;
-      case NRSSI:         sprintf (wsBuf, "{\"payload\":[{\"id\":\"rssi\", \"value\": %d}, {\"id\":\"heap\", \"value\": %d}]}", rssi, (player.isRunning() && config.store.audioinfo)?(int)(100*player.inBufferFilled()/playerBufMax):0); /*rssi = 255;*/ break;
-      case SDPOS:         sprintf (wsBuf, "{\"sdpos\": %lu,\"sdend\": %lu,\"sdtpos\": %lu,\"sdtend\": %lu}", 
-                                  player.getFilePos(), 
-                                  player.getFileSize(), 
-                                  player.getAudioCurrentTime(), 
-                                  player.getAudioFileDuration()); 
+      case STATIONNAME:   jsonEscape(config.station.name, jesc, sizeof(jesc));
+                                  snprintf(wsBuf, sizeof(wsBuf), "{\"payload\":[{\"id\":\"nameset\", \"value\": \"%s\"}]}", jesc); break;
+      case ITEM:          snprintf(wsBuf, sizeof(wsBuf), "{\"current\": %d}", config.lastStation()); break;
+      case TITLE:         jsonEscape(config.station.title, jesc, sizeof(jesc));
+                                  snprintf(wsBuf, sizeof(wsBuf), "{\"payload\":[{\"id\":\"meta\", \"value\": \"%s\"}]}", jesc);
+                                  telnet.printf("##CLI.META#: %s\n> ", config.station.title); break;
+      case VOLUME:        snprintf(wsBuf, sizeof(wsBuf), "{\"payload\":[{\"id\":\"volume\", \"value\": %d}]}", config.store.volume); telnet.printf("##CLI.VOL#: %d\n", config.store.volume); break;
+      case NRSSI:         snprintf(wsBuf, sizeof(wsBuf), "{\"payload\":[{\"id\":\"rssi\", \"value\": %d}, {\"id\":\"heap\", \"value\": %d}]}", rssi, (player.isRunning() && config.store.audioinfo && playerBufMax > 0)?(int)(100*player.inBufferFilled()/playerBufMax):0); break;
+      case SDPOS:         snprintf(wsBuf, sizeof(wsBuf), "{\"sdpos\": %lu,\"sdend\": %lu,\"sdtpos\": %lu,\"sdtend\": %lu}", 
+                                  (unsigned long)player.getPlaybackFilePos(), 
+                                  (unsigned long)player.getFileSize(), 
+                                  (unsigned long)player.getAudioCurrentTime(), 
+                                  (unsigned long)player.getAudioFileDuration()); 
                                   break;
-      case SDLEN:         sprintf (wsBuf, "{\"sdmin\": %lu,\"sdmax\": %lu}", player.sd_min, player.sd_max); break;
-      case SDSNUFFLE:     sprintf (wsBuf, "{\"snuffle\": %d}", config.store.sdsnuffle); break;
-      case BITRATE:       sprintf (wsBuf, "{\"payload\":[{\"id\":\"bitrate\", \"value\": %d}, {\"id\":\"fmt\", \"value\": \"%s\"}]}", config.station.bitrate, getFormat(config.configFmt)); break;
-      case MODE:          sprintf (wsBuf, "{\"payload\":[{\"id\":\"playerwrap\", \"value\": \"%s\"}]}", player.status() == PLAYING ? "playing" : "stopped"); telnet.info(); break;
-      case EQUALIZER:     sprintf (wsBuf, "{\"payload\":[{\"id\":\"bass\", \"value\": %d}, {\"id\": \"middle\", \"value\": %d}, {\"id\": \"trebble\", \"value\": %d}]}", config.store.bass, config.store.middle, config.store.trebble); break;
-      case BALANCE:       sprintf (wsBuf, "{\"payload\":[{\"id\": \"balance\", \"value\": %d}]}", config.store.balance); break;
-      case SDINIT:        sprintf (wsBuf, "{\"sdinit\": %d}", SDC_CS!=255); break;
-      case GETPLAYERMODE: sprintf (wsBuf, "{\"playermode\": \"%s\"}", config.getMode()==PM_SDCARD?"modesd":"modeweb"); break;
+      case SDLEN:         snprintf(wsBuf, sizeof(wsBuf), "{\"sdmin\": %lu,\"sdmax\": %lu}", (unsigned long)player.sd_min, (unsigned long)player.sd_max); break;
+      case SDSNUFFLE:     snprintf(wsBuf, sizeof(wsBuf), "{\"snuffle\": %d}", config.store.sdsnuffle); break;
+      case BITRATE:       snprintf(wsBuf, sizeof(wsBuf), "{\"payload\":[{\"id\":\"bitrate\", \"value\": %d}, {\"id\":\"fmt\", \"value\": \"%s\"}]}", config.station.bitrate, getFormat(config.configFmt)); break;
+      case MODE:          snprintf(wsBuf, sizeof(wsBuf), "{\"payload\":[{\"id\":\"playerwrap\", \"value\": \"%s\"}]}", player.status() == PLAYING ? "playing" : "stopped"); telnet.info(); break;
+      case EQUALIZER:     snprintf(wsBuf, sizeof(wsBuf), "{\"payload\":[{\"id\":\"bass\", \"value\": %d}, {\"id\": \"middle\", \"value\": %d}, {\"id\": \"trebble\", \"value\": %d}]}", config.store.bass, config.store.middle, config.store.trebble); break;
+      case BALANCE:       snprintf(wsBuf, sizeof(wsBuf), "{\"payload\":[{\"id\": \"balance\", \"value\": %d}]}", config.store.balance); break;
+      case SDINIT:        snprintf(wsBuf, sizeof(wsBuf), "{\"sdinit\": %d}", SDC_CS!=255); break;
+      case GETPLAYERMODE: snprintf(wsBuf, sizeof(wsBuf), "{\"playermode\": \"%s\"}", config.getMode()==PM_SDCARD?"modesd":"modeweb"); break;
       #ifdef USE_SD
-        case CHANGEMODE:    config.changeMode(config.newConfigMode); return; break;
+        case CHANGEMODE:    player.sendCommand({PR_CHANGEMODE, config.newConfigMode}); return; break;
       #endif
       default:          break;
     }
@@ -331,7 +375,7 @@ void NetServer::loop() {
   processQueue();
   websocket.cleanupClients();
   switch (importRequest) {
-    case IMPL:    importPlaylist();  importRequest = IMDONE; break;
+    case IMPL:    if(!importPlaylist()) Serial.println("##[ERROR]#\tPlaylist import failed"); importRequest = IMDONE; break;
     case IMWIFI:  config.saveWifi(); importRequest = IMDONE; break;
     default:      break;
   }
@@ -341,13 +385,13 @@ void NetServer::loop() {
 #if IR_PIN!=255
 void NetServer::irToWs(const char* protocol, uint64_t irvalue) {
   wsBuf[0]='\0';
-  sprintf (wsBuf, "{\"ircode\": %llu, \"protocol\": \"%s\"}", irvalue, protocol);
+  snprintf(wsBuf, sizeof(wsBuf), "{\"ircode\": %llu, \"protocol\": \"%s\"}", (unsigned long long)irvalue, protocol);
   websocket.textAll(wsBuf);
 }
 void NetServer::irValsToWs() {
   if (!irRecordEnable) return;
   wsBuf[0]='\0';
-  sprintf (wsBuf, "{\"irvals\": [%llu, %llu, %llu]}", config.ircodes.irVals[config.irindex][0], config.ircodes.irVals[config.irindex][1], config.ircodes.irVals[config.irindex][2]);
+  snprintf(wsBuf, sizeof(wsBuf), "{\"irvals\": [%llu, %llu, %llu]}", (unsigned long long)config.ircodes.irVals[config.irindex][0], (unsigned long long)config.ircodes.irVals[config.irindex][1], (unsigned long long)config.ircodes.irVals[config.irindex][2]);
   websocket.textAll(wsBuf);
 }
 #endif
@@ -355,8 +399,11 @@ void NetServer::irValsToWs() {
 void NetServer::onWsMessage(void *arg, uint8_t *data, size_t len, uint8_t clientId) {
   AwsFrameInfo *info = (AwsFrameInfo*)arg;
   if (info->final && info->index == 0 && info->len == len && info->opcode == WS_TEXT) {
-    data[len] = 0;
-    if (config.parseWsCommand((const char*)data, _wscmd, _wsval, 65)) {
+    char msg[132];
+    if (len == 0 || len >= sizeof(msg)) return;
+    memcpy(msg, data, len);
+    msg[len] = 0;
+    if (config.parseWsCommand(msg, _wscmd, _wsval, sizeof(_wscmd))) {
       if (strcmp(_wscmd, "ping") == 0) {
         websocket.text(clientId, "{\"pong\": 1}");
         return;
@@ -385,15 +432,14 @@ void NetServer::onWsMessage(void *arg, uint8_t *data, size_t len, uint8_t client
         return;
       }
       
-      if(cmd.exec(_wscmd, _wsval, clientId)){
-        return;
-      }
+      cmd.post(_wscmd, _wsval, clientId);
+      return;
     }
   }
 }
 
 void NetServer::getPlaylist(uint8_t clientId) {
-  sprintf(nsBuf, "{\"file\": \"http://%s%s\"}", config.ipToStr(WiFi.localIP()), PLAYLIST_PATH);
+  snprintf(nsBuf, sizeof(nsBuf), "{\"file\": \"http://%s%s\"}", config.ipToStr(WiFi.localIP()), PLAYLIST_PATH);
   if (clientId == 0) { websocket.textAll(nsBuf); } else { websocket.text(clientId, nsBuf); }
 }
 
@@ -407,42 +453,89 @@ int NetServer::_readPlaylistLine(File &file, char * line, size_t size){
 }
 
 bool NetServer::importPlaylist() {
-  if(config.getMode()==PM_SDCARD) return false;
-  //player.sendCommand({PR_STOP, 0});
+  StorageGuard _fs;
+  if(config.getMode()==PM_SDCARD) {
+    SPIFFS.remove(TMP_PATH);
+    return false;
+  }
   File tempfile = SPIFFS.open(TMP_PATH, "r");
   if (!tempfile) {
     return false;
   }
   char linePl[BUFLEN*3];
   int sOvol;
-  _readPlaylistLine(tempfile, linePl, sizeof(linePl)-1);
-  if (config.parseCSV(linePl, nsBuf, nsBuf2, sOvol)) {
-    tempfile.close();
-    SPIFFS.rename(TMP_PATH, PLAYLIST_PATH);
-    requestOnChange(PLAYLISTSAVED, 0);
-    return true;
-  }
-  if (config.parseJSON(linePl, nsBuf, nsBuf2, sOvol)) {
-    File playlistfile = SPIFFS.open(PLAYLIST_PATH, "w");
-    snprintf(linePl, sizeof(linePl)-1, "%s\t%s\t%d", nsBuf, nsBuf2, 0);
-    playlistfile.println(linePl);
-    while (tempfile.available()) {
-      _readPlaylistLine(tempfile, linePl, sizeof(linePl)-1);
-      if (config.parseJSON(linePl, nsBuf, nsBuf2, sOvol)) {
-        snprintf(linePl, sizeof(linePl)-1, "%s\t%s\t%d", nsBuf, nsBuf2, 0);
-        playlistfile.println(linePl);
+  int format = 0; // 1 = csv, 2 = json
+  size_t lines = 0;
+  while (tempfile.available()) {
+    int n = _readPlaylistLine(tempfile, linePl, sizeof(linePl)-1);
+    if (n <= 0) continue;
+    if (format == 0) {
+      if (config.parseCSV(linePl, nsBuf, sizeof(nsBuf), nsBuf2, sizeof(nsBuf2), sOvol)) format = 1;
+      else if (config.parseJSON(linePl, nsBuf, sizeof(nsBuf), nsBuf2, sizeof(nsBuf2), sOvol)) format = 2;
+      else { tempfile.close(); SPIFFS.remove(TMP_PATH); return false; }
+    }
+    if (format == 1) {
+      if (!config.parseCSV(linePl, nsBuf, sizeof(nsBuf), nsBuf2, sizeof(nsBuf2), sOvol)) {
+        tempfile.close();
+        SPIFFS.remove(TMP_PATH);
+        return false;
+      }
+    } else {
+      if (!config.parseJSON(linePl, nsBuf, sizeof(nsBuf), nsBuf2, sizeof(nsBuf2), sOvol)) {
+        tempfile.close();
+        SPIFFS.remove(TMP_PATH);
+        return false;
       }
     }
-    playlistfile.flush();
-    playlistfile.close();
+    lines++;
+  }
+  if (format == 0 || lines == 0) {
     tempfile.close();
     SPIFFS.remove(TMP_PATH);
+    return false;
+  }
+  if (format == 1) {
+    tempfile.close();
+    if (SPIFFS.exists(INDEX_PATH)) SPIFFS.remove(INDEX_PATH);
+    if (SPIFFS.exists(PLAYLIST_PATH)) SPIFFS.remove(PLAYLIST_PATH);
+    if (!SPIFFS.rename(TMP_PATH, PLAYLIST_PATH)) {
+      SPIFFS.remove(TMP_PATH);
+      return false;
+    }
     requestOnChange(PLAYLISTSAVED, 0);
     return true;
   }
+  // JSON -> CSV conversion after full validation
+  tempfile.seek(0, SeekSet);
+  if (SPIFFS.exists(INDEX_PATH)) SPIFFS.remove(INDEX_PATH);
+  if (SPIFFS.exists(PLAYLIST_PATH)) SPIFFS.remove(PLAYLIST_PATH);
+  File playlistfile = SPIFFS.open(PLAYLIST_PATH, "w");
+  if (!playlistfile) {
+    tempfile.close();
+    SPIFFS.remove(TMP_PATH);
+    return false;
+  }
+  bool ok = true;
+  while (tempfile.available()) {
+    int n = _readPlaylistLine(tempfile, linePl, sizeof(linePl)-1);
+    if (n <= 0) continue;
+    if (!config.parseJSON(linePl, nsBuf, sizeof(nsBuf), nsBuf2, sizeof(nsBuf2), sOvol)) { ok = false; break; }
+    int w = snprintf(linePl, sizeof(linePl), "%s\t%s\t%d", nsBuf, nsBuf2, sOvol);
+    if (w <= 0 || (size_t)w >= sizeof(linePl)) { ok = false; break; }
+    size_t written = playlistfile.println(linePl);
+    if (written == 0) { ok = false; break; }
+  }
+  playlistfile.flush();
+  playlistfile.close();
   tempfile.close();
+  if (!ok) {
+    SPIFFS.remove(PLAYLIST_PATH);
+    SPIFFS.remove(TMP_PATH);
+    return false;
+  }
   SPIFFS.remove(TMP_PATH);
-  return false;
+  requestOnChange(PLAYLISTSAVED, 0);
+  return true;
 }
 
 void NetServer::requestOnChange(requestType_e request, uint8_t clientId) {
@@ -458,69 +551,111 @@ void NetServer::resetQueue(){
 }
 
 void handleUpload(AsyncWebServerRequest *request, String filename, size_t index, uint8_t *data, size_t len, bool final) {
-  static int freeSpace = 0;
+  UploadCtx *ctx = uploadCtx(request);
+  if(ctx == NULL) return;
   if(request->url()=="/upload"){
+    StorageGuard _fs;
     if (!index) {
-      if(filename!="tempwifi.csv"){
-        //player.sendCommand({PR_STOP, 0});
-        if(SPIFFS.exists(PLAYLIST_PATH)) SPIFFS.remove(PLAYLIST_PATH);
-        if(SPIFFS.exists(INDEX_PATH)) SPIFFS.remove(INDEX_PATH);
-        if(SPIFFS.exists(PLAYLIST_SD_PATH)) SPIFFS.remove(PLAYLIST_SD_PATH);
-        if(SPIFFS.exists(INDEX_SD_PATH)) SPIFFS.remove(INDEX_SD_PATH);
+      if(SPIFFS.exists(TMP_PATH)) SPIFFS.remove(TMP_PATH);
+      size_t total = SPIFFS.totalBytes();
+      size_t used = SPIFFS.usedBytes();
+      const size_t reserve = 8192;
+      ctx->limit = (total > used + reserve) ? total - used - reserve : 0;
+      request->_tempFile = SPIFFS.open(TMP_PATH, "w");
+      if(!request->_tempFile || ctx->limit == 0) {
+        Serial.printf("##[UPLOAD]# open=%d total=%u used=%u limit=%u\n", (bool)request->_tempFile, (unsigned)total, (unsigned)used, (unsigned)ctx->limit);
+        ctx->failed = true;
+        ctx->errorCode = 413;
+        if(request->_tempFile) request->_tempFile.close();
+        SPIFFS.remove(TMP_PATH);
       }
-      freeSpace = (float)SPIFFS.totalBytes()/100*68-SPIFFS.usedBytes();
-      request->_tempFile = SPIFFS.open(TMP_PATH , "w");
-    }else{
-      
     }
-    if (len) {
-      if(freeSpace>index+len){
-        request->_tempFile.write(data, len);
+    if (!ctx->failed && len) {
+      if(index > ctx->limit || len > ctx->limit - index) {
+        Serial.printf("##[UPLOAD]# limit hit idx=%u len=%u limit=%u\n", (unsigned)index, (unsigned)len, (unsigned)ctx->limit);
+        ctx->failed = true;
+        ctx->errorCode = 413;
+        request->_tempFile.close();
+        SPIFFS.remove(TMP_PATH);
+      } else {
+        size_t written = request->_tempFile.write(data, len);
+        if(written != len) {
+          Serial.printf("##[UPLOAD]# write fail idx=%u len=%u written=%u limit=%u\n", (unsigned)index, (unsigned)len, (unsigned)written, (unsigned)ctx->limit);
+          ctx->failed = true;
+          ctx->errorCode = 413;
+          request->_tempFile.close();
+          SPIFFS.remove(TMP_PATH);
+        }
       }
     }
     if (final) {
-      request->_tempFile.close();
-      freeSpace = 0;
+      if(request->_tempFile) request->_tempFile.close();
+      if(ctx->failed) SPIFFS.remove(TMP_PATH);
     }
   }else if(request->url()=="/update"){
     if (!index) {
-      int target = (request->getParam("updatetarget", true)->value() == "spiffs") ? U_SPIFFS : U_FLASH;
+      int target = U_FLASH;
+      AsyncWebParameter *p = request->getParam("updatetarget", true);
+      if(p && p->value() == "spiffs") target = U_SPIFFS;
       Serial.printf("Update Start: %s\n", filename.c_str());
+      ctx->total = request->contentLength();
+      ctx->lastProgress = -1;
       player.sendCommand({PR_STOP, 0});
       display.putRequest(NEWMODE, UPDATING);
+      display.putRequest(UPDATEPROGRESS, 0);
       if (!Update.begin(UPDATE_SIZE_UNKNOWN, target)) {
         Update.printError(Serial);
-        request->send(200, "text/html", updateError());
+        ctx->failed = true;
+        ctx->errorCode = 500;
       }
     }
-    if (!Update.hasError()) {
+    if (!ctx->failed && !Update.hasError() && len) {
       if (Update.write(data, len) != len) {
         Update.printError(Serial);
-        request->send(200, "text/html", updateError());
+        ctx->failed = true;
+        ctx->errorCode = 500;
+      }
+    }
+    if (!ctx->failed && !Update.hasError() && ctx->total > 0) {
+      size_t uploaded = index + len;
+      int percent = (int)((uploaded * 100ULL) / (unsigned long long)ctx->total);
+      if(percent > 99) percent = 99;
+      if(percent == 0 || percent >= ctx->lastProgress + 2) {
+        ctx->lastProgress = percent;
+        display.putRequest(UPDATEPROGRESS, percent);
       }
     }
     if (final) {
-      if (Update.end(true)) {
+      if (!ctx->failed && Update.end(true)) {
         Serial.printf("Update Success: %uB\n", index + len);
+        display.putRequest(UPDATEPROGRESS, 100);
       } else {
         Update.printError(Serial);
-        request->send(200, "text/html", updateError());
+        ctx->failed = true;
+        ctx->errorCode = 500;
       }
     }
   }else{ // "/webboard"
+    StorageGuard _fs;
     DBGVB("File: %s, size:%u bytes, index: %u, final: %s\n", filename.c_str(), len, index, final?"true":"false");
     if (!index) {
-      player.sendCommand({PR_STOP, 0});
       String spath = "/www/";
       if(filename=="playlist.csv" || filename=="wifi.csv") spath = "/data/";
       request->_tempFile = SPIFFS.open(spath + filename , "w");
+      if(!request->_tempFile) {
+        ctx->failed = true;
+        ctx->errorCode = 500;
+      }
     }
-    if (len) {
-      request->_tempFile.write(data, len);
+    if (!ctx->failed && len) {
+      if(request->_tempFile.write(data, len) != len) {
+        ctx->failed = true;
+        ctx->errorCode = 500;
+      }
     }
     if (final) {
-      request->_tempFile.close();
-      if(filename=="playlist.csv") config.indexPlaylist();
+      if(request->_tempFile) request->_tempFile.close();
+      if(!ctx->failed && filename=="playlist.csv") netserver.requestOnChange(PLAYLISTSAVED, 0);
     }
   }
 }
@@ -548,6 +683,13 @@ void handleNotFound(AsyncWebServerRequest * request) {
 #endif
   if(request->url()=="/emergency") { request->send_P(200, "text/html", emergency_form); return; }
   if(request->method() == HTTP_POST && request->url()=="/webboard" && config.emptyFS) { request->redirect("/"); ESP.restart(); return; }
+  if(request->method() == HTTP_POST && request->url()=="/webboard") {
+    UploadCtx *ctx = (UploadCtx*)request->_tempObject;
+    if(ctx && ctx->failed) {
+      request->send(ctx->errorCode ? ctx->errorCode : 500, "text/plain", "Upload failed");
+      return;
+    }
+  }
   if (request->method() == HTTP_GET) {
     DBGVB("[%s] client ip=%s request of %s", __func__, config.ipToStr(request->client()->remoteIP()), request->url().c_str());
     if (strcmp(request->url().c_str(), PLAYLIST_PATH) == 0 || 
@@ -556,13 +698,10 @@ void handleNotFound(AsyncWebServerRequest * request) {
         strcmp(request->url().c_str(), TMP_PATH) == 0 || 
         strcmp(request->url().c_str(), PLAYLIST_SD_PATH) == 0 || 
         strcmp(request->url().c_str(), INDEX_SD_PATH) == 0) {
-#ifdef MQTT_ROOT_TOPIC
-      if (strcmp(request->url().c_str(), PLAYLIST_PATH) == 0) while (mqttplaylistblock) vTaskDelay(5);
-#endif
       if(strcmp(request->url().c_str(), PLAYLIST_PATH) == 0 && config.getMode()==PM_SDCARD){
-        netserver.chunkedHtmlPage("application/octet-stream", request, PLAYLIST_SD_PATH);
+        netserver.sendFileResponse(request, PLAYLIST_SD_PATH);
       }else{
-        netserver.chunkedHtmlPage("application/octet-stream", request, request->url().c_str());
+        netserver.sendFileResponse(request, request->url().c_str());
       }
       return;
     }// if (strcmp(request->url().c_str(), PLAYLIST_PATH) == 0 || 
@@ -571,10 +710,18 @@ void handleNotFound(AsyncWebServerRequest * request) {
   if (request->method() == HTTP_POST) {
     if(request->url()=="/webboard"){ request->redirect("/"); return; } // <--post files from /data/www
     if(request->url()=="/upload"){ // <--upload playlist.csv or wifi.csv
+      StorageGuard _fs;
+      UploadCtx *ctx = (UploadCtx*)request->_tempObject;
+      if(ctx && ctx->failed) {
+        request->send(ctx->errorCode ? ctx->errorCode : 500, "text/plain", ctx->errorCode == 413 ? "Playlist too large for SPIFFS" : "Upload failed");
+        return;
+      }
       if (request->hasParam("plfile", true, true)) {
+        if(!SPIFFS.exists(TMP_PATH)) { request->send(400, "text/plain", "No file uploaded"); return; }
         netserver.importRequest = IMPL;
         request->send(200);
       } else if (request->hasParam("wifile", true, true)) {
+        if(!SPIFFS.exists(TMP_PATH)) { request->send(400, "text/plain", "No file uploaded"); return; }
         netserver.importRequest = IMWIFI;
         request->send(200);
       } else {
@@ -583,8 +730,10 @@ void handleNotFound(AsyncWebServerRequest * request) {
       return;
     }
     if(request->url()=="/update"){ // <--upload firmware
-      shouldReboot = !Update.hasError();
-      AsyncWebServerResponse *response = request->beginResponse(200, "text/plain", shouldReboot ? "OK" : updateError());
+      UploadCtx *ctx = (UploadCtx*)request->_tempObject;
+      bool ok = !Update.hasError() && (!ctx || !ctx->failed);
+      shouldReboot = ok;
+      AsyncWebServerResponse *response = request->beginResponse(ok ? 200 : 500, "text/plain", ok ? "OK" : updateError());
       response->addHeader("Connection", "close");
       request->send(response);
       return;
@@ -596,7 +745,7 @@ void handleNotFound(AsyncWebServerRequest * request) {
     return;
   }
   if (request->url() == "/variables.js") {
-    sprintf (netserver.nsBuf, "var yoVersion='%s';\nvar formAction='%s';\nvar playMode='%s';\n", YOVERSION, (network.status == CONNECTED && !config.emptyFS)?"webboard":"", (network.status == CONNECTED)?"player":"ap");
+    snprintf(netserver.nsBuf, sizeof(netserver.nsBuf), "var yoVersion='%s';\nvar formAction='%s';\nvar playMode='%s';\n", YOVERSION, (network.status == CONNECTED && !config.emptyFS)?"webboard":"", (network.status == CONNECTED)?"player":"ap");
     request->send(200, "text/html", netserver.nsBuf);
     return;
   }
@@ -655,12 +804,10 @@ void handleIndex(AsyncWebServerRequest * request) {
     int paramsNr = request->params();
     if(paramsNr==1){
       AsyncWebParameter* p = request->getParam(0);
-      if(cmd.exec(p->name().c_str(),p->value().c_str())) {
-        if(p->name()=="reset" || p->name()=="clearspiffs") request->redirect("/");
-        if(p->name()=="clearspiffs") { delay(100); ESP.restart(); }
-        request->send(200, "text/plain", "");
-        return;
-      }
+      if(p->name()=="reset" || p->name()=="clearspiffs") request->redirect("/");
+      cmd.post(p->name().c_str(), p->value().c_str(), 0);
+      request->send(200, "text/plain", "");
+      return;
     }
     if (request->hasArg("trebble") && request->hasArg("middle") && request->hasArg("bass")) {
       config.setTone(request->getParam("bass")->value().toInt(), request->getParam("middle")->value().toInt(), request->getParam("trebble")->value().toInt());

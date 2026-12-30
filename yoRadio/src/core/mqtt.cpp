@@ -6,6 +6,7 @@
 #include "WiFi.h"
 #include "player.h"
 #include "commandhandler.h"
+#include "network.h"
 
 AsyncMqttClient mqttClient;
 TimerHandle_t mqttReconnectTimer;
@@ -71,7 +72,7 @@ void mqttPublishVolume(){
 }
 
 void onMqttDisconnect(AsyncMqttClientDisconnectReason reason) {
-  if (WiFi.isConnected()) {
+  if (WiFi.isConnected() && network.status == CONNECTED) {
     xTimerStart(mqttReconnectTimer, 0);
   }
 }
@@ -79,40 +80,30 @@ void onMqttDisconnect(AsyncMqttClientDisconnectReason reason) {
 void onMqttMessage(char* topic, char* payload, AsyncMqttClientMessageProperties properties, size_t len, size_t index, size_t total) {
   if (len == 0) return;
   if(len<20){
-    char buf[len+1];
-    strncpy(buf, payload, len);
+    char buf[20];
+    memcpy(buf, payload, len);
     buf[len]='\0';
-    if(cmd.exec(buf, "")) return;
-    if (strcmp(buf, "turnoff") == 0) {
-      uint8_t sst = config.store.smartstart;
-      config.setDspOn(0);
-      player.sendCommand({PR_STOP, 0});
-      delay(100);
-      config.saveValue(&config.store.smartstart, sst);
-      return;
-    }
-    if (strcmp(buf, "turnon") == 0) {
-      config.setDspOn(1);
-      if (config.store.smartstart == 1) player.sendCommand({PR_PLAY, config.lastStation()});
-      return;
-    }
     int volume;
     if ( sscanf(buf, "vol %d", &volume) == 1) {
       if (volume < 0) volume = 0;
       if (volume > 254) volume = 254;
-      player.setVol(volume);
+      char val[8];
+      snprintf(val, sizeof(val), "%d", volume);
+      cmd.post("vol", val, 0);
       return;
     }
     int sb;
     if (sscanf(buf, "play %d", &sb) == 1 ) {
       if (sb < 1) sb = 1;
-      uint16_t cs = config.playlistLength();
-      if (sb >= cs) sb = cs;
-      player.sendCommand({PR_PLAY, (uint16_t)sb});
+      char val[12];
+      snprintf(val, sizeof(val), "%d", sb);
+      cmd.post("playstation", val, 0);
       return;
     }
+    cmd.post(buf, "", 0);
+    return;
   }else{
-    if(len>MQTT_BURL_SIZE) return;
+    if(len>=MQTT_BURL_SIZE) return;
     strncpy(player.burl, payload, len);
     player.burl[len]='\0';
     player.sendCommand({PR_BURL, 0});

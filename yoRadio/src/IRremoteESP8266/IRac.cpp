@@ -1,3 +1,5 @@
+#include "../core/irmode.h"
+#if !defined(IRREMOTE_MIN)
 // Copyright 2019 David Conran
 
 // Provide a universal/standard interface for sending A/C nessages.
@@ -5061,3 +5063,5 @@ namespace IRAcUtils {
     return true;
   }
 }  // namespace IRAcUtils
+
+#endif // !IRREMOTE_MIN

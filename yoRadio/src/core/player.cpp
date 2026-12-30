@@ -14,6 +14,7 @@
 Player player;
 QueueHandle_t playerQueue;
 
+
 #if VS1053_CS!=255 && !I2S_INTERNAL
   #if VS_HSPI
     Player::Player(): Audio(VS1053_CS, VS1053_DCS, VS1053_DREQ, &SPI2) {}
@@ -41,7 +42,7 @@ void Player::init() {
   playerQueue=NULL;
   _resumeFilePos = 0;
   _hasError=false;
-  playerQueue = xQueueCreate( 5, sizeof( playerRequestParams_t ) );
+  playerQueue = xQueueCreate( 10, sizeof( playerRequestParams_t ) );
   setOutputPins(false);
   delay(50);
 #ifdef MQTT_ROOT_TOPIC
@@ -98,7 +99,7 @@ void Player::setError(const char *e){
 
 void Player::_stop(bool alreadyStopped){
   log_i("%s called", __func__);
-  if(config.getMode()==PM_SDCARD && !alreadyStopped) config.sdResumePos = player.getFilePos();
+  if(config.getMode()==PM_SDCARD && !alreadyStopped) config.sdResumePos = player.getPlaybackFilePos();
   _status = STOPPED;
   setOutputPins(false);
   if(!_hasError) config.setTitle((display.mode()==LOST || display.mode()==UPDATING)?"":LANG::const_PlStopped);
@@ -108,7 +109,6 @@ void Player::_stop(bool alreadyStopped){
     nextion.bitrate(config.station.bitrate);
   #endif
   setDefaults();
-  if(!alreadyStopped) stopSong();
   netserver.requestOnChange(BITRATE, 0);
   display.putRequest(DBITRATE);
   display.putRequest(PSTOP);
@@ -159,6 +159,13 @@ void Player::loop() {
         toggle();
         break;
       }
+      case PR_CHANGEMODE: {
+        bool wasPlaying = isRunning() || _status == PLAYING;
+        if(wasPlaying) _stop();
+        config.changeMode(requestP.payload);
+        if(wasPlaying) sendCommand({PR_PLAY, config.lastStation()});
+        break;
+      }
       case PR_VOL: {
         config.setVolume(requestP.payload);
         Audio::setVolume(volToI2S(requestP.payload));
@@ -168,8 +175,10 @@ void Player::loop() {
       case PR_CHECKSD: {
         if(config.getMode()==PM_SDCARD){
           if(!sdman.cardPresent()){
-            sdman.stop();
+            bool wasPlaying = isRunning() || _status == PLAYING;
+            if(wasPlaying) _stop();
             config.changeMode(PM_WEB);
+            if(wasPlaying) sendCommand({PR_PLAY, config.lastStation()});
           }
         }
         break;
@@ -192,6 +201,16 @@ void Player::loop() {
     }
   }
   Audio::loop();
+  #if I2S_DOUT==255 && !I2S_INTERNAL
+    if(config.store.vumeter && isRunning()) {
+      static uint32_t lastVuSample = 0;
+      uint32_t now = millis();
+      if(now - lastVuSample >= VU_SAMPLE_INTERVAL_MS) {
+        lastVuSample = now;
+        Audio::computeVUlevel();
+      }
+    }
+  #endif
   if(!isRunning() && _status==PLAYING) _stop(true);
   if(_volTimer){
     if((millis()-_volTicks)>3000){
@@ -220,13 +239,21 @@ void Player::_play(uint16_t stationId) {
   _status = STOPPED;
   setOutputPins(false);
   remoteStationName = false;
+  uint16_t prevStation = config.lastStation();
   
   if(!config.prepareForPlaying(stationId)) return;
   _loadVol(config.store.volume);
   
   bool isConnected = false;
   if(config.getMode()==PM_SDCARD && SDC_CS!=255){
-    isConnected=connecttoFS(sdman,config.station.url,config.sdResumePos==0?_resumeFilePos:config.sdResumePos-player.sd_min);
+    uint32_t resumePos = 0;
+    if(prevStation == stationId) {
+      resumePos = config.sdResumePos != 0 ? config.sdResumePos : _resumeFilePos;
+    } else {
+      config.sdResumePos = 0;
+      _resumeFilePos = 0;
+    }
+    isConnected=connecttoFS(sdman,config.station.url,resumePos);
   }else {
     config.saveValue(&config.store.play_mode, static_cast<uint8_t>(PM_WEB));
   }
@@ -273,19 +300,25 @@ void Player::browseUrl(){
 #endif
 
 void Player::prev() {
+  uint16_t len = config.playlistLength();
+  if(len == 0) return;
   uint16_t lastStation = config.lastStation();
+  if(lastStation == 0 || lastStation > len) lastStation = 1;
   if(config.getMode()==PM_WEB || !config.store.sdsnuffle){
-    if (lastStation == 1) config.lastStation(config.playlistLength()); else config.lastStation(lastStation-1);
+    if (lastStation == 1) config.lastStation(len); else config.lastStation(lastStation-1);
   }
   sendCommand({PR_PLAY, config.lastStation()});
 }
 
 void Player::next() {
+  uint16_t len = config.playlistLength();
+  if(len == 0) return;
   uint16_t lastStation = config.lastStation();
+  if(lastStation == 0 || lastStation > len) lastStation = 1;
   if(config.getMode()==PM_WEB || !config.store.sdsnuffle){
-    if (lastStation == config.playlistLength()) config.lastStation(1); else config.lastStation(lastStation+1);
+    if (lastStation == len) config.lastStation(1); else config.lastStation(lastStation+1);
   }else{
-    config.lastStation(random(1, config.playlistLength()));
+    config.lastStation((uint16_t)random(1, (long)len + 1));
   }
   sendCommand({PR_PLAY, config.lastStation()});
 }

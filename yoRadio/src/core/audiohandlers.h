@@ -22,7 +22,7 @@ void audio_info(const char *info) {
   }
   char* ici; char b[20]={0};
   if ((ici = strstr(info, "BitRate: ")) != NULL) {
-    strlcpy(b, ici + 9, 50);
+    strlcpy(b, ici + 9, sizeof(b));
     audio_bitrate(b);
   }
 }
@@ -115,14 +115,16 @@ void audio_eof_stream(const char *info){
   if (config.getMode()==PM_WEB){
     player.sendCommand({PR_PLAY, config.lastStation()});
   }else{
-    player.setResumeFilePos( config.sdResumePos==0?0:config.sdResumePos-player.sd_min);
+    player.setResumeFilePos(config.sdResumePos);
     player.sendCommand({PR_PLAY, config.lastStation()});
   }
 }
 
 void audio_progress(uint32_t startpos, uint32_t endpos){
   player.sd_min = startpos;
-  player.sd_max = endpos;
+  uint32_t end = startpos + endpos;
+  if(end < startpos) end = UINT32_MAX;
+  player.sd_max = end;
   netserver.requestOnChange(SDLEN, 0);
 }
 

@@ -11,6 +11,12 @@
 //#include "core/mqtt.h"
 #include "core/optionschecker.h"
 #include "core/timekeeper.h"
+#include "core/storage.h"
+#include "core/commandhandler.h"
+#include "core/diagnostics.h"
+#ifdef USE_SD
+#include "core/sdmanager.h"
+#endif
 #ifdef USE_NEXTION
 #include "displays/nextion.h"
 #endif
@@ -48,7 +54,10 @@ void setupOTA(){
       ESP.restart();
     })
     .onProgress([](unsigned int progress, unsigned int total) {
-      telnet.printf("Progress OTA: %u%%\r", (progress / (total / 100)));
+      unsigned int percent = total ? (progress * 100U / total) : 0;
+      if(percent > 100) percent = 100;
+      telnet.printf("Progress OTA: %u%%\r", percent);
+      display.putRequest(UPDATEPROGRESS, (int)percent);
     })
     .onError([](ota_error_t error) {
       telnet.printf("Error[%u]: ", error);
@@ -70,6 +79,9 @@ void setupOTA(){
 
 void setup() {
   Serial.begin(115200);
+  storageInit();
+  diagRegisterTask("loopTask");
+  cmd.init();
   if(REAL_LEDBUILTIN!=255) pinMode(REAL_LEDBUILTIN, OUTPUT);
   if (yoradio_on_setup) yoradio_on_setup();
   pm.on_setup();
@@ -82,6 +94,8 @@ void setup() {
     initControls();
     display.putRequest(DSP_START);
     while(!display.ready()) delay(10);
+    enableLoopWDT();
+    pm.on_end_setup();
     return;
   }
   if(SDC_CS!=255) {
@@ -102,14 +116,22 @@ void setup() {
   if (config.store.smartstart == 1) {
     player.sendCommand({PR_PLAY, config.lastStation()});
   }
+#ifdef USE_SD
+  sdman.startAutoDetect();
+#endif
+  enableLoopWDT();
   pm.on_end_setup();
 }
 
 void loop() {
   timekeeper.loop1();
+  network.loop();
   telnet.loop();
-  if (network.status == CONNECTED || network.status==SDREADY) {
+  cmd.loop();
+  if (network.status == CONNECTED || network.status == SDREADY || network.status == FAILED) {
     player.loop();
+  }
+  if (network.status == CONNECTED) {
 #if USE_OTA
     ArduinoOTA.handle();
 #endif
