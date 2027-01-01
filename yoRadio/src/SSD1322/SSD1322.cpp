@@ -84,7 +84,7 @@
 */
 Jamis_SSD1322::Jamis_SSD1322(int16_t w, int16_t h, SPIClass *spi,
   int8_t dc_pin, int8_t rst_pin, int8_t cs_pin, uint32_t bitrate) : 
-  Adafruit_GFX(w, h), spi(spi ? spi : &SPI), buffer(NULL),
+  Adafruit_GFX(w, h), spi(spi ? spi : &SPI), buffer(NULL), _dirty(false),
   mosiPin(-1), clkPin(-1), dcPin(dc_pin), csPin(cs_pin), rstPin(rst_pin) {
 #ifdef SPI_HAS_TRANSACTION
   spiSettings = SPISettings(bitrate, MSBFIRST, SPI_MODE3);
@@ -316,6 +316,7 @@ void Jamis_SSD1322::drawPixel(int16_t x, int16_t y, uint16_t color) {
     }
     buffer[(x >> 1) + (y)*WIDTH/2] &= (x % 2) ? 0xF0 : 0x0F;
     buffer[(x >> 1) + (y)*WIDTH/2] |=  (color << (!(x & 1) * 4) );
+    _dirty = true;
   }
 }
 
@@ -329,6 +330,7 @@ void Jamis_SSD1322::drawPixel(int16_t x, int16_t y, uint16_t color) {
 */
 void Jamis_SSD1322::clearDisplay(void) {
   memset(buffer, 0, WIDTH * ((HEIGHT) / 2));
+  _dirty = true;
 }
 
 /*!
@@ -389,6 +391,7 @@ void Jamis_SSD1322::drawFastHLineInternal(
       w = (WIDTH - x);
     }
     if(w > 0) { // Proceed only if width is positive
+      _dirty = true;
       // NOTE: This is _not_ fast. But with 4bit packing, I just want this done.
       uint16_t yOffset = (y)*WIDTH/2;
       uint8_t b1 = (x % 2) ? 0xF0 : 0x0F;
@@ -458,7 +461,7 @@ void Jamis_SSD1322::drawFastVLineInternal(
       __h = (HEIGHT - __y);
     }
     if(__h > 0) { // Proceed only if height is now positive
-
+      _dirty = true;
       //buffer[((x + w) >> 1) + yOffset] |=  (color << (!(w & 1) * 4) );
       uint16_t xOffset = (x >> 1);
       uint16_t mask = (color << (!(x & 1) * 4) );
@@ -526,6 +529,7 @@ uint8_t *Jamis_SSD1322::getBuffer(void) {
             of graphics commands, as best needed by one's own application.
 */
 void Jamis_SSD1322::display(void) {
+  if(!_dirty) return;
   TRANSACTION_START
 
   // Set column address: Set_Column_Address(0x00, MAXCOLS-1);
@@ -546,10 +550,10 @@ void Jamis_SSD1322::display(void) {
 
   uint16_t count = WIDTH * ((HEIGHT) / 2);
   //Serial.printlnf("%i", count);
-  uint8_t *ptr   = buffer;
   SSD1322_MODE_DATA
-  while(count--) SPIwrite(*ptr++);
+  spi->writeBytes(buffer, count);
   TRANSACTION_END
+  _dirty = false;
 }
 
 void Jamis_SSD1322::invertDisplay(boolean flag) {

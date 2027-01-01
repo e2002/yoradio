@@ -235,6 +235,13 @@ Work is in progress...
 
 ---
 ## Version history
+#### v0.10.104
+- fixed stuttering in configurations with an SD card
+- smooth screensaver clock movement on SSD1322 displays
+- new `options.html.gz` file
+  upload `yoRadio/data/www/options.html.gz` via Webboard Uploader: http://radioipaddr/webboard
+  After updating, please clear your browser cache.
+
 #### v0.10.100
 ##### Fixed
 - Improved web/WS/OTA/SD stability: removed blocking calls and races, added safe parsers and size checks, playlist import is fully validated before replacing the existing playlist.

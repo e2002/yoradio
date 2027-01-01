@@ -107,7 +107,7 @@ ScrollWidget::ScrollWidget(const char* separator, ScrollConfig conf, uint16_t fg
 }
 
 ScrollWidget::~ScrollWidget() {
-  free(_fb);
+  delete _fb;
   free(_sep);
   free(_window);
 }
@@ -731,10 +731,10 @@ bool ClockWidget::_getTime(){
 }
 
 uint16_t ClockWidget::_left(){
-  if(_fb->ready()) return 0; else return _clockleft;
+  if(_fb && _fb->ready()) return 0; else return _clockleft;
 }
 uint16_t ClockWidget::_top(){
-  if(_fb->ready()) return _timeheight; else return _config.top;
+  if(_fb && _fb->ready()) return _timeheight; else return _config.top;
 }
 
 void ClockWidget::_getTimeBounds() {
@@ -794,7 +794,7 @@ void ClockWidget::_printClock(bool force, bool clear, bool toggleDots){
     gfx.print(_timebuffer);
     if(_fullclock){
       // lines, date & dow
-      bool fullClockOnScreensaver = (!config.isScreensaver || (_fb->ready() && FULL_SCR_CLOCK));
+      bool fullClockOnScreensaver = (!config.isScreensaver || ((_fb && _fb->ready()) && FULL_SCR_CLOCK));
       _linesleft = _left()+_timewidth+_space;
       if(fullClockOnScreensaver){
         gfx.drawFastVLine(_linesleft, _top()-_timeheight, _timeheight, config.theme.div);
@@ -851,12 +851,12 @@ void ClockWidget::_printClock(bool force, bool clear, bool toggleDots){
   gfx.setCursor(_left()+_dotsleft, _top());
   gfx.print(":");
   gfx.setFont();
-  if(_fb->ready()) _fb->display();
+  if(_fb && _fb->ready()) _fb->display();
 }
 
 void ClockWidget::_clearClock(){
 #ifdef PSFBUFFER
-  if(_fb->ready()) _fb->clear();
+  if(_fb && _fb->ready()) _fb->clear();
   else
 #endif
 #ifndef CLOCKFONT5x7
@@ -867,7 +867,7 @@ void ClockWidget::_clearClock(){
 }
 
 void ClockWidget::startScreensaver(){
-#ifdef PSFBUFFER
+#if defined(PSFBUFFER) || DSP_MODEL==DSP_SSD1322
   if(_animating) return;
   _getTimeBounds();
   int16_t minX, maxX, minY, maxY;
@@ -887,6 +887,7 @@ void ClockWidget::startScreensaver(){
   _config.top = (uint16_t)_animY;
   _moved = true;
   _getTimeBounds();
+#ifdef PSFBUFFER
   if(_fb && !_fb->ready()) {
     _fb->begin(&dsp, _clockleft, _config.top - _timeheight, _clockwidth, _clockheight + 1, config.theme.background, true);
     if(!_fb->ready()) {
@@ -896,6 +897,7 @@ void ClockWidget::startScreensaver(){
   } else if(_fb) {
     _fb->setPosition(_clockleft, _config.top - _timeheight);
   }
+#endif
   _animLast = millis();
   _animTransferUs = 0;
   _animating = true;
@@ -977,10 +979,10 @@ void ClockWidget::_moveAnimated(uint16_t x, uint16_t y){
     return;
   }
 #endif
-  _clearClock();              // fallback without framebuffer
+  _clearClock();              // fallback: display has its own full framebuffer
   _config.left = x;
   _config.top = y;
-  _printClock(true, false);
+  _printClock(true, false, false);
 }
 
 void ClockWidget::_deflectAfterBounce(bool hitX, bool hitY){
@@ -1018,7 +1020,7 @@ void ClockWidget::_deflectAfterBounce(bool hitX, bool hitY){
 }
 
 void ClockWidget::_animate(uint16_t elapsedMs){
-#ifdef PSFBUFFER
+#if defined(PSFBUFFER) || DSP_MODEL==DSP_SSD1322
   if(elapsedMs < 1) elapsedMs = 1;
   int16_t minX, maxX, minY, maxY;
   _getAnimBounds(minX, maxX, minY, maxY);
@@ -1064,7 +1066,7 @@ void ClockWidget::_animate(uint16_t elapsedMs){
 }
 
 void ClockWidget::loop(){
-#ifdef PSFBUFFER
+#if defined(PSFBUFFER) || DSP_MODEL==DSP_SSD1322
   if(!_active || _locked || !_animating) return;
   uint32_t now = millis();
   uint32_t minStep = SCREENSAVER_CLOCK_STEP_MS;
@@ -1091,7 +1093,7 @@ void ClockWidget::_draw(){
 
 void ClockWidget::_reset(){
 #ifdef PSFBUFFER
-  if(_fb->ready()) {
+  if(_fb && _fb->ready()) {
     _fb->freeBuffer();
     _getTimeBounds();
     _begin();

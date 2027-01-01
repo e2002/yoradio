@@ -45,6 +45,35 @@ void SDManager::stop(){
   ready = false;
 }
 
+bool SDManager::cardProbe(){
+  StorageGuard _fs;
+  if(ready) {
+    if(cardPresent()) return true;
+    end();
+    ready = false;
+    return false;
+  }
+  pinMode(SDC_CS, OUTPUT);
+  digitalWrite(SDC_CS, HIGH);
+  SDREALSPI.begin();
+  SDREALSPI.beginTransaction(SPISettings(400000, MSBFIRST, SPI_MODE0));
+  for(uint8_t i = 0; i < 10; i++) SDREALSPI.transfer(0xFF);
+  digitalWrite(SDC_CS, LOW);
+  SDREALSPI.transfer(0xFF);
+  static const uint8_t cmd0[6] = {0x40, 0x00, 0x00, 0x00, 0x00, 0x95};
+  for(uint8_t i = 0; i < 6; i++) SDREALSPI.transfer(cmd0[i]);
+  uint8_t r = 0xFF;
+  for(uint8_t i = 0; i < 32; i++) {
+    r = SDREALSPI.transfer(0xFF);
+    if(!(r & 0x80)) break;
+  }
+  digitalWrite(SDC_CS, HIGH);
+  SDREALSPI.transfer(0xFF);
+  SDREALSPI.transfer(0xFF);
+  SDREALSPI.endTransaction();
+  return (r == 0x01);
+}
+
 bool SDManager::probe(){
   StorageGuard _fs;
   if(ready) {
@@ -201,12 +230,27 @@ static void sdCardDetectTask(void *pvParameters) {
     } else {
 #if SD_AUTOPLAY
       if (network.status == CONNECTED) {
-        bool present = sdman.probe();
         if (firstRun) {
           // Keep the saved mode after boot regardless of a card already
           // being inserted. Auto-switch only on a later insert/eject event.
-          wasPresent = present;
+          // Mount the card and leave it ready: switching to SD mode later
+          // then does not need to reinitialize it.
+          bool mounted = sdman.probe();
+          wasPresent = mounted ? true : sdman.cardProbe();
           firstRun = false;
+          continue;
+        }
+        bool present = sdman.cardProbe();
+        if (present && !sdman.ready && !wasPresent) {
+          if (sdman.probe()) {
+            wasPresent = true;
+            pendingTarget = PM_SDCARD;
+            pendingTicks = 0;
+            player.sendCommand({PR_CHANGEMODE, PM_SDCARD});
+          } else {
+            // Card answers but cannot be mounted; wait for removal/reinsert.
+            wasPresent = true;
+          }
         } else if (present && !wasPresent) {
           wasPresent = true;
           pendingTarget = PM_SDCARD;
