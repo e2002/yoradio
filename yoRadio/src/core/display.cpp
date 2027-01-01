@@ -641,7 +641,7 @@ void Display::_time(bool redraw) {
     config.setBrightness();
   }
 #endif
-#ifndef PSFBUFFER
+#if !defined(PSFBUFFER) && DSP_MODEL!=DSP_SSD1322
   if(config.isScreensaver && network.timeinfo.tm_sec % 60 == 0){
     #if TIME_SIZE<19
       uint16_t ft=static_cast<uint16_t>(random(TFT_FRAMEWDT, (dsp.height()-TIME_SIZE*CHARHEIGHT-TFT_FRAMEWDT)));

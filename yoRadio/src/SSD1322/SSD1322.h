@@ -83,6 +83,7 @@ class Jamis_SSD1322 : public Adafruit_GFX {
     
     SPIClass    *spi;
     uint8_t     *buffer;
+    bool         _dirty;
     int8_t       mosiPin    ,  clkPin    ,  dcPin    ,  csPin, rstPin;
 #if defined(SPI_HAS_TRANSACTION)
     SPISettings  spiSettings;

@@ -5,10 +5,11 @@ class SDManager : public SDFS {
   public:
     bool ready;
   public:
-    SDManager(FSImplPtr impl) : SDFS(impl) {}
+    SDManager(FSImplPtr impl) : SDFS(impl), ready(false) {}
     bool start();
     void stop();
     bool probe();
+    bool cardProbe();
     bool cardPresent();
     void listSD(File &plSDfile, File &plSDindex, const char * dirname, uint8_t levels);
     void indexSDPlaylist();
